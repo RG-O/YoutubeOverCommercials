@@ -137,9 +137,13 @@ gpu_checked = False
 # older preference version is ignored so it cannot affect the new configuration.
 preference_version = 0
 
-# Debug screenshot preview. Debug mode is supplied by the extension through
-# msg.data.preferences.isDebugMode; it is not a plugin-manifest preference.
+# Debug screenshot preview. It is shown only when debug mode is on and the
+# "show-debug-screenshot-preview" plugin preference is checked. Debug mode is
+# supplied by the extension through msg.data.preferences.isDebugMode; it is
+# not a plugin-manifest preference.
+DEFAULT_SHOW_DEBUG_SCREENSHOT_PREVIEW = False
 is_debug_mode = False
+show_debug_screenshot_preview = DEFAULT_SHOW_DEBUG_SCREENSHOT_PREVIEW
 DEBUG_WINDOW_NAME = "AI Commercial Detector - Debug Preview"
 debug_preview_frozen = False
 debug_latest_screenshot = None
@@ -226,6 +230,7 @@ def reset_runtime_state():
     global gpu_checked
     global preference_version
     global is_debug_mode
+    global show_debug_screenshot_preview
     global debug_preview_frozen
     global debug_latest_screenshot
 
@@ -276,8 +281,14 @@ def reset_runtime_state():
     preference_version = 0
 
     is_debug_mode = False
+    show_debug_screenshot_preview = DEFAULT_SHOW_DEBUG_SCREENSHOT_PREVIEW
     debug_preview_frozen = False
     debug_latest_screenshot = None
+
+
+def is_debug_preview_enabled():
+    """Return True when the debug screenshot preview window should be shown."""
+    return is_debug_mode and show_debug_screenshot_preview
 
 
 def close_debug_window():
@@ -292,7 +303,7 @@ def close_debug_window():
 
 def show_debug_screenshot(screenshot_bytes, label):
     """Decode and display one JPEG in the debug preview window."""
-    if not is_debug_mode:
+    if not is_debug_preview_enabled():
         return
 
     try:
@@ -314,20 +325,29 @@ def show_debug_screenshot(screenshot_bytes, label):
         print(f"Debug preview failed: {exc}")
 
 
-def update_debug_mode(preferences):
-    """Apply msg.data.preferences.isDebugMode for the current session."""
+def update_debug_preview(debug_mode=None, show_preview=None):
+    """Apply a change to debug mode or the preview preference for this session.
+
+    Opens or closes the preview window when it should now be shown or hidden.
+    """
     global is_debug_mode
+    global show_debug_screenshot_preview
     global debug_preview_frozen
     global debug_latest_screenshot
 
-    new_debug_mode = bool(preferences.get("isDebugMode", False))
-    if new_debug_mode == is_debug_mode:
+    was_enabled = is_debug_preview_enabled()
+
+    if debug_mode is not None:
+        is_debug_mode = debug_mode
+    if show_preview is not None:
+        show_debug_screenshot_preview = show_preview
+
+    if is_debug_preview_enabled() == was_enabled:
         return
 
-    is_debug_mode = new_debug_mode
     debug_preview_frozen = False
 
-    if is_debug_mode:
+    if is_debug_preview_enabled():
         print("Debug screenshot preview enabled")
         if debug_latest_screenshot is not None:
             show_debug_screenshot(debug_latest_screenshot, "Live")
@@ -373,7 +393,19 @@ async def handle_extension_message(msg):
     # Debug mode belongs to the extension's general preferences, not this
     # plugin's manifest preferences. Apply it whenever the extension sends it.
     if "isDebugMode" in preferences:
-        update_debug_mode(preferences)
+        update_debug_preview(debug_mode=bool(preferences.get("isDebugMode", False)))
+
+    # The preview preference only affects the debug window, so it is applied
+    # here rather than in apply_plugin_preferences(), where any change would
+    # cause the in-progress Ollama result to be ignored.
+    if "show-debug-screenshot-preview" in custom_trigger_plugin_preferences:
+        update_debug_preview(
+            show_preview=get_bool_preference(
+                custom_trigger_plugin_preferences,
+                "show-debug-screenshot-preview",
+                DEFAULT_SHOW_DEBUG_SCREENSHOT_PREVIEW,
+            )
+        )
 
     if message_type == "plugin_manifest":
         print("Plugin Manifest Requested. Sending Manifest.")
@@ -514,6 +546,20 @@ def get_string_preference(preferences, key, default):
 
     value = str(value).strip()
     return value if value else default
+
+
+def get_bool_preference(preferences, key, default):
+    """Read a checkbox preference safely and fall back to its default."""
+    value = preferences.get(key, default)
+
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes", "on")
+    if isinstance(value, (int, float)):
+        return value != 0
+
+    return default
 
 
 def get_context_size_preference(preferences, key, default):
@@ -1015,7 +1061,7 @@ async def process_screenshot(screenshot_bytes):
     # Always remember the newest screenshot in debug mode. While an Ollama call
     # is running, keep the visible window frozen on the last image in the batch
     # actually sent to the model.
-    if is_debug_mode:
+    if is_debug_preview_enabled():
         debug_latest_screenshot = screenshot_bytes
         if not debug_preview_frozen:
             show_debug_screenshot(screenshot_bytes, "Live")
@@ -1066,7 +1112,7 @@ async def maybe_start_analysis():
     # Freeze the debug preview on the final screenshot in the exact batch being
     # handed to Ollama. Incoming screenshots can continue filling the rolling
     # buffer without replacing this preview until the analysis finishes.
-    if is_debug_mode and screenshots:
+    if is_debug_preview_enabled() and screenshots:
         global debug_preview_frozen
         debug_preview_frozen = True
         show_debug_screenshot(screenshots[-1], "Last image sent to model")
@@ -1296,7 +1342,7 @@ async def analyze_screenshot_batch(
         # while the preview was frozen, jump directly to the newest one. A new
         # model call may immediately freeze it again on its own final batch image.
         debug_preview_frozen = False
-        if is_debug_mode and debug_latest_screenshot is not None and websocket is not None:
+        if is_debug_preview_enabled() and debug_latest_screenshot is not None and websocket is not None:
             show_debug_screenshot(debug_latest_screenshot, "Live")
 
         # Important for frequency=0: if at least one screenshot arrived while
@@ -1997,6 +2043,18 @@ async def send_manifest():
                                 "default": DEFAULT_SCREENSHOT_TRIM_LEFT_PERCENT,
                                 "min": 0,
                                 "max": 100,
+                            },
+                            {
+                                "key": "show-debug-screenshot-preview",
+                                "label": "Show Screenshot Preview Window in Debug Mode",
+                                "tooltip": (
+                                    "While the extension's debug mode is on, opens a window on "
+                                    "your PC showing the screenshots the plugin receives. While "
+                                    "the AI is working, it shows the last screenshot sent to the "
+                                    "AI. Useful for checking your screenshot size and trim settings."
+                                ),
+                                "type": "checkbox",
+                                "default": DEFAULT_SHOW_DEBUG_SCREENSHOT_PREVIEW,
                             },
                         ],
                     },

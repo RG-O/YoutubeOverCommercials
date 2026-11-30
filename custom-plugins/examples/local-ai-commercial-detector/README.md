@@ -81,6 +81,7 @@ or report any issues or enhancement requests on the [issues tab](https://github.
 
 ### Version 1.8.4
 
+- Added "Show Screenshot Preview Window in Debug Mode" setting (off by default) so the debug screenshot preview window only opens when you want it
 - Errors now show a short explanation of what went wrong (like Ollama not running, the AI model not being downloaded, or not having enough memory for the AI model)
 - Unexpected errors are now shown in the status instead of disconnecting the plugin
 - Fixed an invalid message from the extension disconnecting the plugin
