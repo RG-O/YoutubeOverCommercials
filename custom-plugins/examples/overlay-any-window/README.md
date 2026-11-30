@@ -37,6 +37,11 @@ or report any issues or enhancement requests on the [issues tab](https://github.
 
 ## Changelog
 
+### Version 1.1.2
+
+- Errors now explain in simple terms what went wrong and how to fix it (like Windows not allowing the window to be moved, or the window being closed) instead of just saying the plugin had a problem
+- More technical error details are now available in the browser console when debug mode is turned on
+
 ### Version 1.1.1
 
 - Fixed the chosen window sometimes not coming to the front, especially on Windows 11

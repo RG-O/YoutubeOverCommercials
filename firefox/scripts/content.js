@@ -647,6 +647,9 @@ function sendMessageToPlugins(type) {
                 addMessageAlertToMainVideo("Issue connecting to or using your custom plugin API. See console for more info. After fixing, refresh and re-initiate extension to try again.");
             } else if (response.pluginOverlayAPIResponse?.status !== "ok" && response.pluginOverlayAPIResponse?.message) {
                 addMessageAlertToMainVideo(response.pluginOverlayAPIResponse.message, response.pluginOverlayAPIResponse?.status, response.pluginOverlayAPIResponse?.messageDisplayTime);
+                if (isDebugMode) {
+                    console.log(response);
+                }
             } else if (isDebugMode) {
                 console.log(response);
             }

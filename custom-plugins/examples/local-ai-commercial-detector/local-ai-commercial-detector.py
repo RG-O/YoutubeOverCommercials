@@ -3,6 +3,7 @@ import json
 import re
 import subprocess
 import time
+import traceback
 
 import cv2
 import numpy as np
@@ -15,7 +16,7 @@ PLUGIN_PROTOCOL_VERSION = 1  # DO NOT TOUCH
 
 PLUGIN_NAME = "AI Commercial Detector"
 PLUGIN_ID = "ai-commercial-detector-ws"  # Must be unique
-PLUGIN_VERSION = "1.8.3"
+PLUGIN_VERSION = "1.8.4"
 
 PORT = 64145
 
@@ -25,6 +26,10 @@ PORT = 64145
 DEFAULT_OLLAMA_MODEL = "qwen2.5vl:7b"
 DEFAULT_OLLAMA_CONTEXT_SIZE = None  # None = let the Ollama runtime decide
 OLLAMA_HOST = "http://127.0.0.1:11434"
+
+UNEXPECTED_ERROR_MESSAGE = (
+    "⚠️ AI plugin error. Restart it, or turn on debug mode for details."
+)
 
 # Regular-programming and commercial defaults intentionally match. They are
 # separate preferences so users can tune the two states independently.
@@ -161,7 +166,13 @@ async def handle_client(connection):
             if isinstance(message, bytes):
                 await handle_screenshot(message)
             else:
-                msg = json.loads(message)
+                try:
+                    msg = json.loads(message)
+                except json.JSONDecodeError as error:
+                    # A bad message shouldn't drop the connection to the extension.
+                    print("Received invalid JSON:", error)
+                    continue
+
                 await handle_message(msg)
 
     except websockets.exceptions.ConnectionClosed:
@@ -341,6 +352,16 @@ async def cancel_analysis_task():
 
 
 async def handle_message(msg):
+    """Handle a message, showing the user a simple explanation if anything fails."""
+    try:
+        await handle_extension_message(msg)
+    except Exception:
+        debug = traceback.format_exc()
+        print(f"Plugin error: {UNEXPECTED_ERROR_MESSAGE}\n{debug}")
+        await send_status(UNEXPECTED_ERROR_MESSAGE, debug)
+
+
+async def handle_extension_message(msg):
     global commercial_state
     global consecutive_yes_count
 
@@ -976,6 +997,16 @@ def build_current_preferences_debug():
 
 
 async def handle_screenshot(screenshot_bytes):
+    """Handle a screenshot, showing the user a simple explanation if anything fails."""
+    try:
+        await process_screenshot(screenshot_bytes)
+    except Exception:
+        debug = traceback.format_exc()
+        print(f"Plugin error: {UNEXPECTED_ERROR_MESSAGE}\n{debug}")
+        await send_status(UNEXPECTED_ERROR_MESSAGE, debug)
+
+
+async def process_screenshot(screenshot_bytes):
     global screenshot_version
     global debug_latest_screenshot
 
@@ -1251,8 +1282,8 @@ async def analyze_screenshot_batch(
                 )
             else:
                 await send_status(
-                    "AI commercial detection error",
-                    f"Ollama analysis failed: {exc}",
+                    describe_ollama_error(exc),
+                    f"Ollama analysis failed ({type(exc).__name__}): {exc}\n\n{traceback.format_exc()}",
                 )
     finally:
         # Only clear the task slot if this coroutine is still the registered
@@ -1405,6 +1436,28 @@ def build_ai_debug_header(stats):
         f"Response tokens: {format_token_count(stats['response_tokens'])}\n"
         f"Total tokens: {format_token_count(stats['total_tokens'])}"
     )
+
+
+def describe_ollama_error(exc):
+    """Explain a failed Ollama request in simple terms for the user."""
+    error_text = str(exc).lower()
+
+    # The ollama package raises ConnectionError when Ollama isn't running.
+    if isinstance(exc, ConnectionError):
+        return "⚠️ Can't reach Ollama. Make sure Ollama is installed and running."
+
+    if isinstance(exc, ollama.ResponseError) and (
+        exc.status_code == 404 or "not found" in error_text
+    ):
+        return (
+            f'⚠️ AI model "{ollama_model}" isn\'t downloaded. '
+            f"Run: ollama pull {ollama_model}"
+        )
+
+    if "memory" in error_text:
+        return "⚠️ Not enough memory for the AI model. Try a smaller model."
+
+    return "⚠️ AI detection error. Turn on debug mode for details."
 
 
 def get_context_size_error_details(exc):

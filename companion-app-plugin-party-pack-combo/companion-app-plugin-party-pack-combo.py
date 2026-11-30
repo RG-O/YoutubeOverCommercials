@@ -25,7 +25,7 @@ from PIL import Image, ImageDraw
 PLUGIN_PROTOCOL_VERSION = 1
 BUNDLE_NAME = "Official Plugin Party Pack"
 BUNDLE_ID = "official-plugin-party-pack"
-BUNDLE_VERSION = "1.1.0"
+BUNDLE_VERSION = "1.1.1"
 PARTY_PACK_PORT = 64147
 LOGO_ANALYZER_PORT = 64143
 
@@ -55,7 +55,6 @@ PLUGIN_DEFINITIONS = {
     "ntfy-commercial-notifications": {
         "source_key": "ntfy",
         "name": "Commercial Push Notifications",
-        "version": "1.0.0",
         "description": "Sends ntfy notifications when commercial breaks start and end.",
         "primaryColor": "#317f6f",
         "secondaryColor": "#ffffff",
@@ -65,7 +64,6 @@ PLUGIN_DEFINITIONS = {
     "ai-commercial-detector-ws": {
         "source_key": "ai",
         "name": "AI Commercial Detector",
-        "version": "1.8.1",
         "description": "Uses a local Ollama vision model to detect transitions into and out of commercials.",
         "primaryColor": "#000000",
         "secondaryColor": "#FFFFFF",
@@ -75,7 +73,6 @@ PLUGIN_DEFINITIONS = {
     "overlay-any-window": {
         "source_key": "window",
         "name": "Overlay Any Window",
-        "version": "1.1.1",
         "description": "Uses any visible window as the commercial overlay.",
         "primaryColor": "#ffffff",
         "secondaryColor": "#3b93d9",
@@ -85,7 +82,6 @@ PLUGIN_DEFINITIONS = {
     "speak-keyword-trigger-plugin": {
         "source_key": "voice",
         "name": "Voice Commercial Trigger",
-        "version": "1.0.1",
         "description": "Uses Vosk speech recognition model to trigger commercial / content state changes. NOTE: This speech recognition model will download on first use.",
         "primaryColor": "#8B0000",
         "secondaryColor": "#FFFFE0",
@@ -95,7 +91,6 @@ PLUGIN_DEFINITIONS = {
     "gesture-trigger-plugin": {
         "source_key": "gesture",
         "name": "Hand Gesture Commercial Trigger",
-        "version": "1.1.0",
         "description": "Uses MediaPipe hand gestures model to trigger commercial / content state changes. NOTE: Checking this will index through cameras connected to your PC to populate the camera selection dropdown. And the small gestures recognition model will download on first use.",
         "primaryColor": "#2a5ac0",
         "secondaryColor": "#FFDE34",
@@ -105,7 +100,6 @@ PLUGIN_DEFINITIONS = {
     "vlc-over-commercials": {
         "source_key": "vlc",
         "name": "VLC Over Commercials",
-        "version": "1.1.1",
         "description": "Automatically plays VLC media over commercial breaks.",
         "primaryColor": "#E85E00",
         "secondaryColor": "#f0ccb4",
@@ -166,9 +160,16 @@ class PluginSocketProxy:
             await safe_send_status(
                 self.websocket,
                 self.plugin_id,
-                "Plugin could not send a message",
+                f"{PLUGIN_DEFINITIONS[self.plugin_id]['name']} couldn't send an update to "
+                "the extension. Turn on debug mode in the extension to see the details.",
                 traceback.format_exc(),
             )
+
+
+PARTY_PACK_OUT_OF_DATE_MESSAGE = (
+    "The Plugin Party Pack received a message it couldn't understand. Make sure "
+    "the extension and the Party Pack app are both up to date."
+)
 
 
 async def safe_send_status(websocket, plugin_id, display, debug, display_type="error", display_time=7000):
@@ -196,6 +197,30 @@ async def safe_send_status(websocket, plugin_id, display, debug, display_type="e
 def full_error(prefix=None):
     details = traceback.format_exc()
     return f"{prefix}\n\n{details}" if prefix else details
+
+
+def describe_plugin_error(plugin_id, error, activity=None):
+    """Return (display, debug) explaining an error a plugin didn't handle.
+
+    Uses the plugin's own simple explanation when its error has one.
+    """
+    debug = traceback.format_exc()
+    display = getattr(error, "display", None)
+    if display:
+        return str(display), f"{getattr(error, 'debug', '')}\n\n{debug}".strip()
+
+    definition = PLUGIN_DEFINITIONS.get(plugin_id, {})
+    name = definition.get("name", "A plugin")
+    if "trigger" in definition.get("capabilities", []):
+        # Trigger plugins show status in a small one-line indicator.
+        display = f"⚠️ {name} error. Restart it, or turn on debug mode for details."
+    else:
+        display = (
+            f"{name} hit an unexpected error{f' while {activity}' if activity else ''}. "
+            "Try stopping and restarting the extension. If it keeps happening, "
+            "turn on debug mode in the extension to see the details."
+        )
+    return display, f"{type(error).__name__}: {error}\n\n{debug}"
 
 
 class PluginRuntime:
@@ -233,7 +258,7 @@ async def get_plugin_module(websocket, plugin_id):
     await safe_send_status(
         websocket,
         plugin_id,
-        "Unknown bundled plugin",
+        PARTY_PACK_OUT_OF_DATE_MESSAGE,
         f"No runtime exists for bundled plugin ID: {plugin_id}",
     )
     return None
@@ -284,7 +309,8 @@ async def send_bundle_manifest(websocket):
         plugins.append({
             "name": definition["name"],
             "id": plugin_id,
-            "version": definition["version"],
+            # Use the plugin's own version so there is only one place to update it.
+            "version": globals()[f"{definition['source_key']}_PLUGIN_VERSION"],
             "description": definition.get("description"),
             "primaryColor": definition.get("primaryColor"),
             "secondaryColor": definition.get("secondaryColor"),
@@ -313,7 +339,7 @@ async def send_bundle_manifest(websocket):
 
 async def send_plugin_manifest(websocket, plugin_id):
     if plugin_id not in PLUGIN_DEFINITIONS:
-        await safe_send_status(websocket, plugin_id, "Unknown bundled plugin", f"No manifest exists for bundled plugin ID: {plugin_id}")
+        await safe_send_status(websocket, plugin_id, PARTY_PACK_OUT_OF_DATE_MESSAGE, f"No manifest exists for bundled plugin ID: {plugin_id}")
         return
 
     module = await get_plugin_module(websocket, plugin_id)
@@ -330,7 +356,12 @@ async def send_plugin_manifest(websocket, plugin_id):
         else:
             await module.send_manifest(proxy)
     except Exception:
-        await safe_send_status(websocket, plugin_id, "Could not build plugin settings", traceback.format_exc())
+        await safe_send_status(
+            websocket,
+            plugin_id,
+            f"{PLUGIN_DEFINITIONS[plugin_id]['name']} couldn't load its settings. Try restarting the Party Pack app.",
+            traceback.format_exc(),
+        )
 
 
 async def dispatch_standard_ws(websocket, plugin_id, module, message):
@@ -360,13 +391,9 @@ async def dispatch_to_plugin(websocket, plugin_id, message):
             raise RuntimeError(f"Unknown Party Pack adapter: {adapter}")
     except asyncio.CancelledError:
         raise
-    except Exception:
-        await safe_send_status(
-            websocket,
-            plugin_id,
-            f"{PLUGIN_DEFINITIONS[plugin_id]['name']} had a problem",
-            traceback.format_exc(),
-        )
+    except Exception as error:
+        display, debug = describe_plugin_error(plugin_id, error)
+        await safe_send_status(websocket, plugin_id, display, debug, display_time=15000)
 
 
 async def cleanup_plugin(websocket, plugin_id):
@@ -393,6 +420,7 @@ async def cleanup_plugin(websocket, plugin_id):
             except Exception:
                 pass
             module.websocket = None
+            module.close_debug_window()
 
             # Clear screenshots and all other AI connection-specific state so a
             # later Party Pack session cannot inherit data from this one.
@@ -440,8 +468,9 @@ async def cleanup_plugin(websocket, plugin_id):
                     module,
                     {"type": "end", "data": {"preferences": prefs}},
                 )
-    except Exception:
-        await safe_send_status(websocket, plugin_id, "Plugin cleanup had a problem", traceback.format_exc())
+    except Exception as error:
+        display, debug = describe_plugin_error(plugin_id, error, "shutting down")
+        await safe_send_status(websocket, plugin_id, display, debug, display_time=15000)
 
 
 async def handle_screenshot(websocket, screenshot_bytes):
@@ -457,15 +486,16 @@ async def handle_screenshot(websocket, screenshot_bytes):
     try:
         module.websocket = PluginSocketProxy(websocket, plugin_id)
         await module.handle_screenshot(screenshot_bytes)
-    except Exception:
-        await safe_send_status(websocket, plugin_id, "AI screenshot processing had a problem", traceback.format_exc())
+    except Exception as error:
+        display, debug = describe_plugin_error(plugin_id, error)
+        await safe_send_status(websocket, plugin_id, display, debug)
 
 
 async def handle_message(websocket, message):
     """Party Pack message router. No plugin exception is allowed through it."""
     try:
         if not isinstance(message, dict):
-            await safe_send_status(websocket, BUNDLE_ID, "Invalid Party Pack message", "Incoming JSON was not an object.")
+            await safe_send_status(websocket, BUNDLE_ID, PARTY_PACK_OUT_OF_DATE_MESSAGE, "Incoming JSON was not an object.")
             return
 
         message_type = message.get("type")
@@ -510,7 +540,13 @@ async def handle_message(websocket, message):
     except asyncio.CancelledError:
         raise
     except Exception:
-        await safe_send_status(websocket, BUNDLE_ID, "Party Pack message could not be processed", traceback.format_exc())
+        await safe_send_status(
+            websocket,
+            BUNDLE_ID,
+            "The Plugin Party Pack hit an unexpected error. Try restarting the Party Pack app. "
+            "If it keeps happening, turn on debug mode in the extension to see the details.",
+            traceback.format_exc(),
+        )
 
 
 async def handle_client(websocket):
@@ -530,7 +566,7 @@ async def handle_client(websocket):
             try:
                 message = json.loads(raw_message)
             except Exception:
-                await safe_send_status(websocket, BUNDLE_ID, "Invalid Party Pack message", traceback.format_exc())
+                await safe_send_status(websocket, BUNDLE_ID, PARTY_PACK_OUT_OF_DATE_MESSAGE, traceback.format_exc())
                 continue
 
             await handle_message(websocket, message)
@@ -1060,6 +1096,7 @@ def logo_start_tray() -> None:
 import asyncio
 import json
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -1071,10 +1108,20 @@ ntfy_PLUGIN_PROTOCOL_VERSION = 1  # DO NOT TOUCH
 
 ntfy_PLUGIN_NAME = "Commercial Push Notifications"
 ntfy_PLUGIN_ID = "ntfy-commercial-notifications"  # Must be unique
-ntfy_PLUGIN_VERSION = "1.0.0"
+ntfy_PLUGIN_VERSION = "1.0.1"
 ntfy_PLUGIN_URL = "https://github.com/RG-O/YoutubeOverCommercials/tree/main/custom-plugins/examples/commercial-push-notifications"
 
 ntfy_PORT = 64146
+
+ntfy_UNEXPECTED_ERROR_MESSAGE = (
+    "Commercial Push Notifications: Something unexpected went wrong. Try "
+    "stopping and restarting the extension. If it keeps happening, turn on "
+    "debug mode in the extension to see the details."
+)
+ntfy_INVALID_MESSAGE_MESSAGE = (
+    "Commercial Push Notifications received a message it couldn't read. Make "
+    "sure the extension and plugin are both up to date."
+)
 
 ntfy_clients = set()
 
@@ -1095,20 +1142,8 @@ async def ntfy_handle_client(websocket):
 
                 await ntfy_send_status(
                     websocket,
-                    "Plugin received an invalid message",
+                    ntfy_INVALID_MESSAGE_MESSAGE,
                     f"Could not decode the message as JSON: {error}",
-                    display_type="error",
-                )
-
-            except Exception as error:
-                # Catch unexpected message-processing errors so the plugin
-                # stays running instead of crashing.
-                print("Error while handling message:", error)
-
-                await ntfy_send_status(
-                    websocket,
-                    "Plugin message error",
-                    f"An unexpected error occurred while handling a message: {error}",
                     display_type="error",
                 )
 
@@ -1124,11 +1159,23 @@ async def ntfy_handle_client(websocket):
 
 
 async def ntfy_handle_message(ws, msg):
+    """Handle a message, showing the user a simple explanation if anything fails."""
+    try:
+        await ntfy_handle_extension_message(ws, msg)
+    except Exception:
+        # Catch unexpected errors so the plugin stays running instead of
+        # crashing.
+        debug = traceback.format_exc()
+        print(f"Plugin error: {ntfy_UNEXPECTED_ERROR_MESSAGE}\n{debug}")
+        await ntfy_send_status(ws, ntfy_UNEXPECTED_ERROR_MESSAGE, debug, display_type="error")
+
+
+async def ntfy_handle_extension_message(ws, msg):
     # Make sure the message contains the fields we expect.
     if not isinstance(msg, dict):
         await ntfy_send_status(
             ws,
-            "Invalid plugin message",
+            ntfy_INVALID_MESSAGE_MESSAGE,
             "The message received from the extension was not a JSON object.",
             display_type="error",
         )
@@ -1139,7 +1186,7 @@ async def ntfy_handle_message(ws, msg):
     if not message_type:
         await ntfy_send_status(
             ws,
-            "Invalid plugin message",
+            ntfy_INVALID_MESSAGE_MESSAGE,
             "The message did not contain a 'type' field.",
             display_type="error",
         )
@@ -1186,7 +1233,7 @@ async def ntfy_handle_message(ws, msg):
         if not topic:
             await ntfy_send_status(
                 ws,
-                "ntfy topic is not set",
+                "No ntfy Topic is set. Enter one in the plugin settings to get notifications.",
                 "Enter an ntfy topic in the plugin preferences before notifications can be sent.",
                 display_type="error",
             )
@@ -1271,7 +1318,7 @@ async def ntfy_handle_message(ws, msg):
             # This should normally never happen, but it is safer to handle it.
             await ntfy_send_status(
                 ws,
-                "Invalid commercial state received",
+                ntfy_INVALID_MESSAGE_MESSAGE,
                 (
                     "The commercial_state_change message did not contain "
                     "a valid True or False isCommercialState value."
@@ -1317,7 +1364,7 @@ async def ntfy_send_ntfy_notification(
     if not topic:
         await ntfy_send_status(
             ws,
-            "Could not send ntfy notification",
+            "Notification not sent: no ntfy Topic is set. Enter one in the plugin settings.",
             (
                 f"The {notification_name} notification was not sent because "
                 "the ntfy topic is empty. Enter a topic in the plugin preferences."
@@ -1330,7 +1377,10 @@ async def ntfy_send_ntfy_notification(
     if not server:
         await ntfy_send_status(
             ws,
-            "Could not send ntfy notification",
+            (
+                "Notification not sent: the ntfy Server setting is empty. Enter "
+                "one in the plugin settings, like https://ntfy.sh"
+            ),
             (
                 f"The {notification_name} notification was not sent because "
                 "the ntfy server is empty."
@@ -1399,9 +1449,25 @@ async def ntfy_send_ntfy_notification(
 
         print(debug_message)
 
+        if error.code in (401, 403):
+            display = (
+                "ntfy didn't allow the notification because this topic is "
+                "protected. Choose a different ntfy Topic in the plugin settings."
+            )
+        elif error.code == 429:
+            display = (
+                "ntfy is limiting how many notifications can be sent right now. "
+                "Try again later."
+            )
+        else:
+            display = (
+                f"ntfy couldn't send the notification (error {error.code}). "
+                "Check the ntfy Server setting, or try again later."
+            )
+
         await ntfy_send_status(
             ws,
-            f"ntfy error: HTTP {error.code}",
+            display,
             debug_message,
             display_type="error",
         )
@@ -1417,7 +1483,10 @@ async def ntfy_send_ntfy_notification(
 
         await ntfy_send_status(
             ws,
-            "Could not connect to ntfy",
+            (
+                "Could not reach the ntfy server. Check your internet connection "
+                "and the ntfy Server setting."
+            ),
             debug_message,
             display_type="error",
         )
@@ -1432,7 +1501,7 @@ async def ntfy_send_ntfy_notification(
 
         await ntfy_send_status(
             ws,
-            "ntfy request timed out",
+            "The ntfy server took too long to respond. Try again later.",
             debug_message,
             display_type="error",
         )
@@ -1449,7 +1518,10 @@ async def ntfy_send_ntfy_notification(
 
         await ntfy_send_status(
             ws,
-            "Could not send ntfy notification",
+            (
+                "Could not send the notification. Turn on debug mode in the "
+                "extension to see why."
+            ),
             debug_message,
             display_type="error",
         )
@@ -1673,6 +1745,10 @@ import json
 import re
 import subprocess
 import time
+import traceback
+
+import cv2
+import numpy as np
 from collections import deque
 
 import ollama
@@ -1682,7 +1758,7 @@ ai_PLUGIN_PROTOCOL_VERSION = 1  # DO NOT TOUCH
 
 ai_PLUGIN_NAME = "AI Commercial Detector"
 ai_PLUGIN_ID = "ai-commercial-detector-ws"  # Must be unique
-ai_PLUGIN_VERSION = "1.8.2"
+ai_PLUGIN_VERSION = "1.8.4"
 ai_PLUGIN_URL = "https://github.com/RG-O/YoutubeOverCommercials/tree/main/custom-plugins/examples/local-ai-commercial-detector"
 
 ai_PORT = 64145
@@ -1693,6 +1769,10 @@ ai_PORT = 64145
 ai_DEFAULT_OLLAMA_MODEL = "qwen2.5vl:7b"
 ai_DEFAULT_OLLAMA_CONTEXT_SIZE = None  # None = let the Ollama runtime decide
 ai_OLLAMA_HOST = "http://127.0.0.1:11434"
+
+ai_UNEXPECTED_ERROR_MESSAGE = (
+    "⚠️ AI plugin error. Restart it, or turn on debug mode for details."
+)
 
 # Regular-programming and commercial defaults intentionally match. They are
 # separate preferences so users can tune the two states independently.
@@ -1800,6 +1880,13 @@ ai_gpu_checked = False
 # older preference version is ignored so it cannot affect the new configuration.
 ai_preference_version = 0
 
+# Debug screenshot preview. Debug mode is supplied by the extension through
+# msg.data.preferences.isDebugMode; it is not a plugin-manifest preference.
+ai_is_debug_mode = False
+ai_DEBUG_WINDOW_NAME = "AI Commercial Detector - Debug Preview"
+ai_debug_preview_frozen = False
+ai_debug_latest_screenshot = None
+
 
 async def ai_handle_client(connection):
     """Handle the one WebSocket connection used by this plugin."""
@@ -1822,7 +1909,13 @@ async def ai_handle_client(connection):
             if isinstance(message, bytes):
                 await ai_handle_screenshot(message)
             else:
-                msg = json.loads(message)
+                try:
+                    msg = json.loads(message)
+                except json.JSONDecodeError as error:
+                    # A bad message shouldn't drop the connection to the extension.
+                    print("Received invalid JSON:", error)
+                    continue
+
                 await ai_handle_message(msg)
 
     except websockets.exceptions.ConnectionClosed:
@@ -1832,6 +1925,7 @@ async def ai_handle_client(connection):
         # a result from the old connection from leaking into a later session.
         await ai_cancel_analysis_task()
         ai_websocket = None
+        ai_close_debug_window()
 
         # Clear screenshots and all other connection-specific runtime state as soon
         # as the session ends. The Party Pack cleanup path does this too.
@@ -1873,6 +1967,9 @@ def ai_reset_runtime_state():
     global ai_non_commercial_prompt
     global ai_gpu_checked
     global ai_preference_version
+    global ai_is_debug_mode
+    global ai_debug_preview_frozen
+    global ai_debug_latest_screenshot
 
     ai_commercial_state = False
 
@@ -1920,6 +2017,67 @@ def ai_reset_runtime_state():
     ai_gpu_checked = False
     ai_preference_version = 0
 
+    ai_is_debug_mode = False
+    ai_debug_preview_frozen = False
+    ai_debug_latest_screenshot = None
+
+
+def ai_close_debug_window():
+    """Close the OpenCV debug preview window if it exists."""
+    try:
+        cv2.destroyWindow(ai_DEBUG_WINDOW_NAME)
+        cv2.waitKey(1)
+    except cv2.error:
+        # The window may not have been created yet.
+        pass
+
+
+def ai_show_debug_screenshot(screenshot_bytes, label):
+    """Decode and display one JPEG in the debug preview window."""
+    if not ai_is_debug_mode:
+        return
+
+    try:
+        image_array = np.frombuffer(screenshot_bytes, dtype=np.uint8)
+        frame = cv2.imdecode(image_array, cv2.IMREAD_COLOR)
+        if frame is None:
+            print("Debug preview could not decode screenshot")
+            return
+
+        # Keep one window and put the preview mode in its title bar rather than
+        # drawing over the screenshot, so the displayed pixels remain unchanged.
+        cv2.imshow(ai_DEBUG_WINDOW_NAME, frame)
+        try:
+            cv2.setWindowTitle(ai_DEBUG_WINDOW_NAME, f"{ai_DEBUG_WINDOW_NAME} - {label}")
+        except (AttributeError, cv2.error):
+            pass
+        cv2.waitKey(1)
+    except cv2.error as exc:
+        print(f"Debug preview failed: {exc}")
+
+
+def ai_update_debug_mode(preferences):
+    """Apply msg.data.preferences.isDebugMode for the current session."""
+    global ai_is_debug_mode
+    global ai_debug_preview_frozen
+    global ai_debug_latest_screenshot
+
+    new_debug_mode = bool(preferences.get("isDebugMode", False))
+    if new_debug_mode == ai_is_debug_mode:
+        return
+
+    ai_is_debug_mode = new_debug_mode
+    ai_debug_preview_frozen = False
+
+    if ai_is_debug_mode:
+        print("Debug screenshot preview enabled")
+        if ai_debug_latest_screenshot is not None:
+            ai_show_debug_screenshot(ai_debug_latest_screenshot, "Live")
+    else:
+        print("Debug screenshot preview disabled")
+        ai_debug_latest_screenshot = None
+        ai_close_debug_window()
+
 
 async def ai_cancel_analysis_task():
     """Cancel the current Ollama analysis task, if one is running."""
@@ -1936,6 +2094,16 @@ async def ai_cancel_analysis_task():
 
 
 async def ai_handle_message(msg):
+    """Handle a message, showing the user a simple explanation if anything fails."""
+    try:
+        await ai_handle_extension_message(msg)
+    except Exception:
+        debug = traceback.format_exc()
+        print(f"Plugin error: {ai_UNEXPECTED_ERROR_MESSAGE}\n{debug}")
+        await ai_send_status(ai_UNEXPECTED_ERROR_MESSAGE, debug)
+
+
+async def ai_handle_extension_message(msg):
     global ai_commercial_state
     global ai_consecutive_yes_count
 
@@ -1943,6 +2111,11 @@ async def ai_handle_message(msg):
     data = msg.get("data", {})
     preferences = data.get("preferences", {})
     custom_trigger_plugin_preferences = preferences.get("pluginPreferencesById", {}).get(ai_PLUGIN_ID, {}).get("preferences", {})
+
+    # Debug mode belongs to the extension's general preferences, not this
+    # plugin's manifest preferences. Apply it whenever the extension sends it.
+    if "isDebugMode" in preferences:
+        ai_update_debug_mode(preferences)
 
     if message_type == "plugin_manifest":
         print("Plugin Manifest Requested. Sending Manifest.")
@@ -2566,9 +2739,28 @@ def ai_build_current_preferences_debug():
 
 
 async def ai_handle_screenshot(screenshot_bytes):
+    """Handle a screenshot, showing the user a simple explanation if anything fails."""
+    try:
+        await ai_process_screenshot(screenshot_bytes)
+    except Exception:
+        debug = traceback.format_exc()
+        print(f"Plugin error: {ai_UNEXPECTED_ERROR_MESSAGE}\n{debug}")
+        await ai_send_status(ai_UNEXPECTED_ERROR_MESSAGE, debug)
+
+
+async def ai_process_screenshot(screenshot_bytes):
     global ai_screenshot_version
+    global ai_debug_latest_screenshot
 
     print(f"Received screenshot as JPEG: {len(screenshot_bytes)} bytes")
+
+    # Always remember the newest screenshot in debug mode. While an Ollama call
+    # is running, keep the visible window frozen on the last image in the batch
+    # actually sent to the model.
+    if ai_is_debug_mode:
+        ai_debug_latest_screenshot = screenshot_bytes
+        if not ai_debug_preview_frozen:
+            ai_show_debug_screenshot(screenshot_bytes, "Live")
 
     ai_screenshot_buffer.append(screenshot_bytes)
     ai_screenshot_version += 1
@@ -2613,6 +2805,14 @@ async def ai_maybe_start_analysis():
     state_at_start = ai_commercial_state
     preference_version_at_start = ai_preference_version
 
+    # Freeze the debug preview on the final screenshot in the exact batch being
+    # handed to Ollama. Incoming screenshots can continue filling the rolling
+    # buffer without replacing this preview until the analysis finishes.
+    if ai_is_debug_mode and screenshots:
+        global ai_debug_preview_frozen
+        ai_debug_preview_frozen = True
+        ai_show_debug_screenshot(screenshots[-1], "Last image sent to model")
+
     ai_last_llm_call_time = now
     ai_last_analyzed_screenshot_version = ai_screenshot_version
     ai_analysis_task = asyncio.create_task(
@@ -2633,6 +2833,7 @@ async def ai_analyze_screenshot_batch(
     global ai_consecutive_yes_count
     global ai_commercial_state
     global ai_gpu_checked
+    global ai_debug_preview_frozen
 
     try:
         print(
@@ -2823,8 +3024,8 @@ async def ai_analyze_screenshot_batch(
                 )
             else:
                 await ai_send_status(
-                    "AI commercial detection error",
-                    f"Ollama analysis failed: {exc}",
+                    ai_describe_ollama_error(exc),
+                    f"Ollama analysis failed ({type(exc).__name__}): {exc}\n\n{traceback.format_exc()}",
                 )
     finally:
         # Only clear the task slot if this coroutine is still the registered
@@ -2832,6 +3033,13 @@ async def ai_analyze_screenshot_batch(
         current_task = asyncio.current_task()
         if ai_analysis_task is current_task:
             ai_analysis_task = None
+
+        # Resume live debug preview after this model call. If screenshots arrived
+        # while the preview was frozen, jump directly to the newest one. A new
+        # model call may immediately freeze it again on its own final batch image.
+        ai_debug_preview_frozen = False
+        if ai_is_debug_mode and ai_debug_latest_screenshot is not None and ai_websocket is not None:
+            ai_show_debug_screenshot(ai_debug_latest_screenshot, "Live")
 
         # Important for frequency=0: if at least one screenshot arrived while
         # Ollama was working, immediately check whether another analysis can be
@@ -2970,6 +3178,28 @@ def ai_build_ai_debug_header(stats):
         f"Response tokens: {ai_format_token_count(stats['response_tokens'])}\n"
         f"Total tokens: {ai_format_token_count(stats['total_tokens'])}"
     )
+
+
+def ai_describe_ollama_error(exc):
+    """Explain a failed Ollama request in simple terms for the user."""
+    error_text = str(exc).lower()
+
+    # The ollama package raises ConnectionError when Ollama isn't running.
+    if isinstance(exc, ConnectionError):
+        return "⚠️ Can't reach Ollama. Make sure Ollama is installed and running."
+
+    if isinstance(exc, ollama.ResponseError) and (
+        exc.status_code == 404 or "not found" in error_text
+    ):
+        return (
+            f'⚠️ AI model "{ai_ollama_model}" isn\'t downloaded. '
+            f"Run: ollama pull {ai_ollama_model}"
+        )
+
+    if "memory" in error_text:
+        return "⚠️ Not enough memory for the AI model. Try a smaller model."
+
+    return "⚠️ AI detection error. Turn on debug mode for details."
 
 
 def ai_get_context_size_error_details(exc):
@@ -3544,6 +3774,7 @@ import asyncio
 import ctypes
 import json
 import time
+import traceback
 
 import websockets
 import win32api
@@ -3557,7 +3788,7 @@ window_PLUGIN_PROTOCOL_VERSION = 1 # DO NOT TOUCH
 
 window_PLUGIN_NAME = "Overlay Any Window"
 window_PLUGIN_ID = "overlay-any-window" # Must be unique
-window_PLUGIN_VERSION = "1.1.1"
+window_PLUGIN_VERSION = "1.1.2"
 window_PLUGIN_URL = "https://github.com/RG-O/YoutubeOverCommercials/tree/main/custom-plugins/examples/overlay-any-window"
 
 window_PORT = 64146
@@ -3566,6 +3797,10 @@ window_DWMWA_CLOAKED = 14
 window_GA_ROOT = 2
 window_FRONT_CHECK_ATTEMPTS = 5
 window_FRONT_CHECK_DELAY_SECONDS = 0.1
+window_ERROR_MESSAGE_DISPLAY_MILLISECONDS = 15000
+# Windows error codes
+window_ERROR_ACCESS_DENIED = 5
+window_ERROR_INVALID_WINDOW_HANDLE = 1400
 window_FOCUS_MESSAGE_DISPLAY_MILLISECONDS = 12000
 
 # Results of trying to show the overlay window in front of the browser.
@@ -4239,10 +4474,69 @@ async def window_handle_message(websocket, message):
     # Moving, showing, and muting windows includes short waits for windows to
     # settle, so it runs on a worker thread. This keeps the WebSocket (and, in
     # the Party Pack, every other plugin) responsive in the meantime.
-    statuses = await asyncio.to_thread(window_process_message_with_com, message)
+    try:
+        statuses = await asyncio.to_thread(window_process_message_with_com, message)
+    except Exception as error:
+        display, debug = window_describe_error(error, message)
+        print(f"Plugin error: {display}\n{debug}")
+        statuses = [{
+            "display": display,
+            "debug": debug,
+            "display_type": "error",
+            "display_time": window_ERROR_MESSAGE_DISPLAY_MILLISECONDS,
+        }]
 
     for status in statuses:
         await window_send_status(websocket, **status)
+
+
+def window_describe_error(error, message):
+    """Explain an error in simple terms (display) with technical details (debug).
+
+    Call this from inside an except block so the traceback is available.
+    """
+    debug = traceback.format_exc()
+
+    try:
+        window_title = window_get_overlay_settings(message)["window_title"]
+    except Exception:
+        window_title = ""
+    window_name = f'"{window_title}"' if window_title else "the selected window"
+
+    if isinstance(error, win32gui.error):
+        if error.winerror == window_ERROR_ACCESS_DENIED:
+            display = (
+                f"Windows did not let the plugin move {window_name}. If that "
+                "app is running as administrator, run this plugin as "
+                "administrator too."
+            )
+        elif error.winerror == window_ERROR_INVALID_WINDOW_HANDLE:
+            display = (
+                f"{window_name} was closed. Open it again, or choose a "
+                "different window in the plugin settings."
+            )
+        else:
+            display = (
+                f"Could not move or show {window_name}. It may have been "
+                "closed. Try choosing it again in the plugin settings."
+            )
+
+    # Muting uses pycaw, which reports problems as COM errors.
+    elif type(error).__name__ == "COMError":
+        display = (
+            f"Could not mute or unmute the app that owns {window_name}. Try "
+            'turning off "Mute window program during commercials" in the '
+            "plugin settings."
+        )
+
+    else:
+        display = (
+            "Something unexpected went wrong. Try stopping and restarting the "
+            "extension. If it keeps happening, turn on debug mode in the "
+            "extension to see the details."
+        )
+
+    return f"Overlay Any Window: {display}", debug
 
 
 def window_process_message_with_com(message):
@@ -4287,8 +4581,13 @@ def window_process_message(message):
 
     if not window_title:
         statuses.append({
-            "display": "No window selected",
+            "display": (
+                "Overlay Any Window: No window is selected. Choose one in the "
+                "plugin settings."
+            ),
             "debug": "The window-title preference is empty.",
+            "display_type": "error",
+            "display_time": window_ERROR_MESSAGE_DISPLAY_MILLISECONDS,
         })
         return statuses
 
@@ -4296,8 +4595,13 @@ def window_process_message(message):
 
     if hwnd is None:
         statuses.append({
-            "display": f'Could not find "{window_title}"',
+            "display": (
+                f'Overlay Any Window: Could not find "{window_title}". Make sure '
+                "it's open, or choose a different window in the plugin settings."
+            ),
             "debug": f'Could not find a visible window titled "{window_title}".',
+            "display_type": "error",
+            "display_time": window_ERROR_MESSAGE_DISPLAY_MILLISECONDS,
         })
         return statuses
 
@@ -4575,6 +4879,7 @@ from vosk import Model, KaldiRecognizer
 import os
 import re
 import shutil
+import traceback
 import urllib.request
 import zipfile
 
@@ -4582,7 +4887,7 @@ voice_PLUGIN_PROTOCOL_VERSION = 1 # DO NOT TOUCH
 
 voice_PLUGIN_NAME = "Voice Commercial Trigger"
 voice_PLUGIN_ID = "speak-keyword-trigger-plugin" # Must be unique
-voice_PLUGIN_VERSION = "1.0.2"
+voice_PLUGIN_VERSION = "1.0.3"
 voice_PLUGIN_URL = "https://github.com/RG-O/YoutubeOverCommercials/tree/main/custom-plugins/examples/say-no-to-commercials"
 
 voice_PORT = 64145
@@ -4613,12 +4918,32 @@ voice_COOLDOWN = 3.0
 # again whether listening should stop.
 voice_AUDIO_WAIT_SECONDS = 0.5
 
+voice_UNEXPECTED_ERROR_MESSAGE = (
+    "⚠️ Voice plugin error. Restart it, or turn on debug mode for details."
+)
+
+
+class voice_PluginError(Exception):
+    """An error with a simple explanation for the user and technical details.
+
+    display is shown to the user in the browser. debug has the technical
+    details, which the extension logs to the console in debug mode.
+    """
+
+    def __init__(self, display, debug=None):
+        super().__init__(display)
+        self.display = display
+        self.debug = debug or display
+
 # --------------------------------------------------
 # Global state
 # --------------------------------------------------
 
 voice_listening_task = None
 voice_listening_active = asyncio.Event()
+
+# (display, debug) of the error that stopped listening, if any.
+voice_listening_error = None
 voice_audio_queue = queue.Queue()
 
 voice_current_is_commercial = None
@@ -4715,10 +5040,10 @@ async def voice_ensure_vosk_model(ws):
 
     except Exception as error:
         print(f"Could not download or extract the Vosk model: {error}")
-        await voice_send_status(
+        await voice_report_listening_error(
             ws,
-            "Voice model download failed",
-            str(error),
+            "⚠️ Voice model download failed. Check your internet and restart the plugin.",
+            f"Downloading {voice_MODEL_URL} failed: {error}",
         )
 
         # Remove an incomplete model folder so the next run can retry cleanly.
@@ -4930,7 +5255,14 @@ async def voice_listen_loop(ws):
         # Loading the model takes a few seconds, so it runs on a worker thread
         # to keep the WebSocket (and, in the Party Pack, every other plugin)
         # responsive in the meantime.
-        model = await asyncio.to_thread(Model, voice_MODEL_PATH)
+        try:
+            model = await asyncio.to_thread(Model, voice_MODEL_PATH)
+        except Exception as error:
+            raise voice_PluginError(
+                '⚠️ Voice model won\'t load. Delete the plugin\'s "model" '
+                "folder and restart to download it again.",
+                f"Loading the Vosk model at {voice_MODEL_PATH} failed: {error}",
+            )
 
         recognizer = KaldiRecognizer(model, 16000)
 
@@ -4977,6 +5309,31 @@ async def voice_listen_loop(ws):
     except asyncio.CancelledError:
         print("listen_loop shutting down")
         raise
+
+    except voice_PluginError as error:
+        await voice_report_listening_error(ws, error.display, error.debug)
+
+    except sd.PortAudioError as error:
+        await voice_report_listening_error(
+            ws,
+            (
+                "⚠️ Can't use your microphone. Check it's plugged in and "
+                "allowed in Windows privacy settings."
+            ),
+            f"Opening the default microphone failed: {error}\n\n{traceback.format_exc()}",
+        )
+
+    except Exception:
+        await voice_report_listening_error(ws, voice_UNEXPECTED_ERROR_MESSAGE, traceback.format_exc())
+
+
+async def voice_report_listening_error(ws, display, debug):
+    """Show why listening stopped, and keep showing it until listening restarts."""
+    global voice_listening_error
+
+    print(f"Plugin error: {display}\n{debug}")
+    voice_listening_error = (display, debug)
+    await voice_send_status(ws, display, debug)
 
 # --------------------------------------------------
 # WebSocket handling
@@ -5025,7 +5382,17 @@ async def voice_handle_client(websocket):
 # --------------------------------------------------
 
 async def voice_handle_message(ws, msg):
-    global voice_listening_task, voice_current_is_commercial
+    """Handle a message, showing the user a simple explanation if anything fails."""
+    try:
+        await voice_handle_extension_message(ws, msg)
+    except Exception:
+        debug = traceback.format_exc()
+        print(f"Plugin error: {voice_UNEXPECTED_ERROR_MESSAGE}\n{debug}")
+        await voice_send_status(ws, voice_UNEXPECTED_ERROR_MESSAGE, debug)
+
+
+async def voice_handle_extension_message(ws, msg):
+    global voice_listening_task, voice_current_is_commercial, voice_listening_error
 
     message_type = msg.get("type")
     data = msg.get("data", {})
@@ -5052,8 +5419,11 @@ async def voice_handle_message(ws, msg):
 
         voice_listening_active.set()
 
-        if not voice_listening_task:
+        # Also restart it if it stopped because of an error (like a missing
+        # microphone), so restarting the extension tries again.
+        if not voice_listening_task or voice_listening_task.done():
             print("Starting listening task")
+            voice_listening_error = None
             voice_listening_task = asyncio.create_task(voice_listen_loop(ws))
 
     elif message_type == "commercial_state_change":
@@ -5064,7 +5434,11 @@ async def voice_handle_message(ws, msg):
         if voice_current_is_commercial:
             new_display = "\U0001F5E3 " + voice_get_all_emojis_for_action("content")
 
-        await voice_send_status(ws, new_display, "update display")
+        # Keep showing the error if listening stopped because of one.
+        if voice_listening_error:
+            await voice_send_status(ws, *voice_listening_error)
+        else:
+            await voice_send_status(ws, new_display, "update display")
 
     elif message_type == "browser_fullscreen_state_change":
         print("Fullscreen:", msg["data"]["isFullscreen"])
@@ -5194,6 +5568,7 @@ import os
 import cv2
 import base64
 import platform
+import traceback
 import aiohttp
 
 from pygrabber.dshow_graph import FilterGraph
@@ -5205,7 +5580,7 @@ gesture_PLUGIN_PROTOCOL_VERSION = 1 # DO NOT TOUCH
 
 gesture_PLUGIN_NAME = "Hand Gesture Commercial Trigger"
 gesture_PLUGIN_ID = "gesture-trigger-plugin"
-gesture_PLUGIN_VERSION = "1.1.1"
+gesture_PLUGIN_VERSION = "1.1.2"
 gesture_PLUGIN_URL = "https://github.com/RG-O/YoutubeOverCommercials/tree/main/custom-plugins/examples/thumbs-down-commercials"
 
 # --------------------------------------------------
@@ -5284,6 +5659,28 @@ gesture_default_camera = None
 
 gesture_current_is_commercial = None
 gesture_last_status_display = None
+
+# (display, debug) of the error stopping gesture detection, if any.
+gesture_camera_error = None
+
+gesture_UNEXPECTED_ERROR_MESSAGE = (
+    "⚠️ Gesture plugin error. Restart it, or turn on debug mode for details."
+)
+# How long the camera can fail to send video before the user is told.
+gesture_CAMERA_FAILURE_SECONDS = 3
+
+
+class gesture_PluginError(Exception):
+    """An error with a simple explanation for the user and technical details.
+
+    display is shown to the user in the browser. debug has the technical
+    details, which the extension logs to the console in debug mode.
+    """
+
+    def __init__(self, display, debug=None):
+        super().__init__(display)
+        self.display = display
+        self.debug = debug or display
 
 gesture_gesture_group_states = {}
 
@@ -5369,7 +5766,19 @@ async def gesture_ensure_model_exists(ws):
         return True
 
     except Exception as error:
-        print(f"Failed to download gesture model: {error}")
+        # Remove a partly downloaded model, so it isn't mistaken for a good
+        # one next time and the download is tried again.
+        if os.path.isfile(gesture_MODEL_PATH):
+            try:
+                os.remove(gesture_MODEL_PATH)
+            except OSError:
+                pass
+
+        await gesture_report_camera_error(
+            ws,
+            "⚠️ Gesture model download failed. Check your internet and restart the plugin.",
+            f"Downloading {gesture_MODEL_URL} failed: {error}",
+        )
 
         return False
 
@@ -5656,6 +6065,25 @@ async def gesture_send_expected_resting_status(ws, debug="Ready"):
     )
 
     await gesture_send_status_if_changed(ws, display, debug)
+
+async def gesture_report_camera_error(ws, display, debug):
+    """Show why gesture detection stopped, and keep showing it until it recovers."""
+    global gesture_camera_error
+    global gesture_last_status_display
+
+    print(f"Plugin error: {display}\n{debug}")
+    gesture_camera_error = (display, debug)
+    gesture_last_status_display = None
+    await gesture_send_status(ws, display, debug)
+
+async def gesture_clear_camera_error(ws):
+    """Go back to the normal display once gesture detection works again."""
+    global gesture_camera_error
+    global gesture_last_status_display
+
+    gesture_camera_error = None
+    gesture_last_status_display = None
+    await gesture_send_expected_resting_status(ws, "Camera is sending video again")
 
 async def gesture_send_progress_status(ws, gesture_name, detected_count):
     display = gesture_build_gesture_display(
@@ -6030,12 +6458,8 @@ async def gesture_camera_loop(ws):
     debug_window_created = False
 
     try:
+        # ensure_model_exists shows the user why if this fails.
         if not await gesture_ensure_model_exists(ws):
-            await gesture_send_status(
-                ws,
-                "Model unavailable",
-                "The gesture recognition model could not be downloaded."
-            )
             return
 
         print("Loading MediaPipe model...")
@@ -6058,16 +6482,32 @@ async def gesture_camera_loop(ws):
             )
         )
 
-        recognizer = await gesture_run_on_camera_thread(
-            vision.GestureRecognizer.create_from_options,
-            options,
-        )
+        try:
+            recognizer = await gesture_run_on_camera_thread(
+                vision.GestureRecognizer.create_from_options,
+                options,
+            )
+        except Exception as error:
+            # The model file is probably damaged, so remove it so restarting
+            # downloads a fresh copy.
+            try:
+                os.remove(gesture_MODEL_PATH)
+            except OSError:
+                pass
+
+            raise gesture_PluginError(
+                "⚠️ Gesture model won't load. Restart the plugin to download it again.",
+                f"Loading the MediaPipe model at {gesture_MODEL_PATH} failed: {error}",
+            )
 
         cap = await gesture_run_on_camera_thread(gesture_open_camera)
 
         if not cap.isOpened():
-            print("Failed to open webcam")
-            return
+            raise gesture_PluginError(
+                "⚠️ Can't open your camera. Close other apps using it, "
+                "or pick another camera in the plugin settings.",
+                f"Camera {gesture_CAMERA_INDEX} could not be opened.",
+            )
 
         print("Camera started")
 
@@ -6080,6 +6520,9 @@ async def gesture_camera_loop(ws):
 
         await gesture_send_expected_resting_status(ws, "Ready")
 
+        first_failed_frame_time = None
+        is_camera_failure_reported = False
+
         while True:
             await gesture_camera_active.wait()
 
@@ -6090,8 +6533,29 @@ async def gesture_camera_loop(ws):
             )
 
             if frame is None:
+                # Tell the user if the camera stops sending video (for
+                # example if it was unplugged), but keep trying in case it
+                # comes back.
+                if first_failed_frame_time is None:
+                    first_failed_frame_time = time.time()
+                elif (
+                    not is_camera_failure_reported
+                    and time.time() - first_failed_frame_time >= gesture_CAMERA_FAILURE_SECONDS
+                ):
+                    is_camera_failure_reported = True
+                    await gesture_report_camera_error(
+                        ws,
+                        "⚠️ Camera stopped sending video. Check it's connected.",
+                        f"No frames from camera {gesture_CAMERA_INDEX} for {gesture_CAMERA_FAILURE_SECONDS} seconds.",
+                    )
+
                 await asyncio.sleep(0.01)
                 continue
+
+            first_failed_frame_time = None
+            if is_camera_failure_reported:
+                is_camera_failure_reported = False
+                await gesture_clear_camera_error(ws)
 
             now = time.time()
             detected_hands = []
@@ -6166,8 +6630,11 @@ async def gesture_camera_loop(ws):
         print("camera_loop shutting down")
         raise
 
-    except Exception as error:
-        print(f"Camera loop error: {error}")
+    except gesture_PluginError as error:
+        await gesture_report_camera_error(ws, error.display, error.debug)
+
+    except Exception:
+        await gesture_report_camera_error(ws, gesture_UNEXPECTED_ERROR_MESSAGE, traceback.format_exc())
 
     finally:
         print("Cleaning up camera resources")
@@ -6204,7 +6671,13 @@ async def gesture_handle_client(websocket):
 
     try:
         async for message in websocket:
-            msg = json.loads(message)
+            try:
+                msg = json.loads(message)
+            except json.JSONDecodeError as error:
+                # A bad message shouldn't drop the connection to the extension.
+                print("Received invalid JSON:", error)
+                continue
+
             await gesture_handle_message(websocket, msg)
 
     except websockets.exceptions.ConnectionClosed:
@@ -6235,10 +6708,20 @@ async def gesture_handle_client(websocket):
 # --------------------------------------------------
 
 async def gesture_handle_message(ws, msg):
+    """Handle a message, showing the user a simple explanation if anything fails."""
+    try:
+        await gesture_handle_extension_message(ws, msg)
+    except Exception:
+        debug = traceback.format_exc()
+        print(f"Plugin error: {gesture_UNEXPECTED_ERROR_MESSAGE}\n{debug}")
+        await gesture_send_status(ws, gesture_UNEXPECTED_ERROR_MESSAGE, debug)
+
+async def gesture_handle_extension_message(ws, msg):
     global gesture_camera_task
     global gesture_current_is_commercial
     global gesture_last_status_display
     global gesture_is_debug_mode
+    global gesture_camera_error
 
     message_type = msg["type"]
 
@@ -6282,6 +6765,7 @@ async def gesture_handle_message(ws, msg):
             gesture_camera_task = None
 
         print("Starting camera task")
+        gesture_camera_error = None
         gesture_camera_task = asyncio.create_task(
             gesture_camera_loop(ws)
         )
@@ -6294,6 +6778,11 @@ async def gesture_handle_message(ws, msg):
         if gesture_is_debug_mode:
             print("waiting to send Commercial state updated")
             await asyncio.sleep(3)
+
+        # Keep showing the error if gesture detection stopped because of one.
+        if gesture_camera_error:
+            await gesture_send_status(ws, *gesture_camera_error)
+            return
 
         print("sending Commercial state updated")
         await gesture_send_expected_resting_status(
@@ -6563,6 +7052,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import traceback
 from pathlib import Path
 
 import requests
@@ -6580,7 +7070,7 @@ vlc_PLUGIN_PROTOCOL_VERSION = 1  # DO NOT TOUCH
 
 vlc_PLUGIN_NAME = "VLC Over Commercials"
 vlc_PLUGIN_ID = "vlc-over-commercials"
-vlc_PLUGIN_VERSION = "1.1.1"
+vlc_PLUGIN_VERSION = "1.1.2"
 vlc_PLUGIN_URL = "https://github.com/RG-O/YoutubeOverCommercials/tree/main/custom-plugins/examples/vlc-over-commercials"
 
 
@@ -6607,6 +7097,35 @@ vlc_SNAPSHOT_TIMEOUT_SECONDS = 3
 vlc_SNAPSHOT_RETRY_SECONDS = 30
 # VLC shows the snapshot file name on top of the video for about a second.
 vlc_SNAPSHOT_OSD_SECONDS = 1.2
+
+
+# -----------------------------------------------------------------------------
+# Errors shown to the user
+# -----------------------------------------------------------------------------
+
+
+class vlc_PluginError(Exception):
+    """An error with a simple explanation for the user and technical details.
+
+    display is shown to the user in the browser. debug has the technical
+    details, which the extension logs to the console in debug mode.
+    """
+
+    def __init__(self, display, debug=None):
+        super().__init__(display)
+        self.display = display
+        self.debug = debug or display
+
+
+vlc_LOST_VLC_MESSAGE = (
+    "Lost connection to VLC. If VLC was closed, stop and restart the "
+    "extension to reopen it."
+)
+vlc_UNEXPECTED_ERROR_MESSAGE = (
+    "Something unexpected went wrong. Try stopping and restarting the "
+    "extension. If it keeps happening, turn on debug mode in the extension "
+    "to see the details."
+)
 
 
 # -----------------------------------------------------------------------------
@@ -6705,7 +7224,12 @@ def vlc_find_vlc_exe(custom_path=None):
             custom_path = os.path.join(custom_path, "vlc.exe")
         if os.path.isfile(custom_path):
             return custom_path
-        raise FileNotFoundError(f"Could not find VLC at the custom path: {custom_path}")
+        raise vlc_PluginError(
+            'Could not find VLC at the location in the "Special VLC Application '
+            'Path" setting. Check the location, or leave that setting blank to '
+            "look in the usual place.",
+            f"No vlc.exe found at the custom path: {custom_path}",
+        )
 
     possible_paths = [
         r"C:\Program Files\VideoLAN\VLC\vlc.exe",
@@ -6991,7 +7515,10 @@ def vlc_switch_vlc_media(media_url, preserve_state=True, resume_time=None):
 
         vlc_current_media_url = media_url
 
-        vlc_wait_for_vlc_playing(timeout=30)
+        if not vlc_wait_for_vlc_playing(timeout=30):
+            print(f"VLC did not start playing: {media_url}")
+            return False
+
         vlc_prepare_display_dimensions()
         vlc_update_current_media_audio_status()
 
@@ -7028,7 +7555,14 @@ def vlc_update_media_url_if_changed(preferences):
     if media_url == vlc_current_media_url:
         return False
 
-    return vlc_switch_vlc_media(media_url, preserve_state=True)
+    if not vlc_switch_vlc_media(media_url, preserve_state=True):
+        raise vlc_PluginError(
+            'VLC could not play the new video. Check the "Video URL" in the plugin '
+            "settings. It may be mistyped, offline, or in a format VLC can't play.",
+            f"VLC did not start displaying video within 30 seconds. Media URL: {media_url}",
+        )
+
+    return True
 
 
 def vlc_reset_unhealthy_media(reason):
@@ -7233,6 +7767,22 @@ def vlc_get_english_environment():
     return environment
 
 
+def vlc_close_vlc_after_failed_start():
+    """Close VLC when it couldn't be set up, so trying again starts fresh."""
+    global vlc_vlc_process
+    global vlc_vlc_window_handle
+    global vlc_vlc_http_url
+    global vlc_vlc_http_auth
+
+    if vlc_vlc_process and vlc_vlc_process.poll() is None:
+        vlc_vlc_process.terminate()
+
+    vlc_vlc_process = None
+    vlc_vlc_window_handle = None
+    vlc_vlc_http_url = None
+    vlc_vlc_http_auth = None
+
+
 def vlc_open_vlc_with_media(media_url, custom_vlc_path=None):
     """Start VLC and remember the main window owned by that process."""
     global vlc_vlc_process
@@ -7243,8 +7793,11 @@ def vlc_open_vlc_with_media(media_url, custom_vlc_path=None):
 
     vlc_path = vlc_find_vlc_exe(custom_vlc_path)
     if not vlc_path:
-        raise FileNotFoundError(
-            "Could not find vlc.exe in Program Files or Program Files (x86)."
+        raise vlc_PluginError(
+            "Could not find VLC on this PC. Install VLC from videolan.org, or "
+            'enter where it is installed in the "Special VLC Application Path" '
+            "setting.",
+            "vlc.exe was not found in Program Files or Program Files (x86).",
         )
 
     vlc_clear_snapshots()
@@ -7254,37 +7807,43 @@ def vlc_open_vlc_with_media(media_url, custom_vlc_path=None):
     vlc_vlc_http_url = f"http://{vlc_VLC_HTTP_HOST}:{http_port}/requests/status.json"
     vlc_vlc_http_auth = ("", http_password)
 
-    vlc_vlc_process = subprocess.Popen(
-        [
-            vlc_path,
-            "--qt-start-minimized",
-            "--qt-minimal-view",
-            "--extraintf",
-            "http",
-            "--http-host",
-            vlc_VLC_HTTP_HOST,
-            "--http-port",
-            str(http_port),
-            "--http-password",
-            http_password,
-            "--qt-continue=2",
-            "--qt-notification=0",
-            "--no-video-title-show",
-            "--no-qt-privacy-ask",
-            "--no-qt-error-dialogs",
-            "--no-qt-updates-notif",
-            "--no-one-instance",
-            "--no-one-instance-when-started-from-file",
-            "--loop",
-            # Snapshots are only used to measure the video's real shape.
-            "--snapshot-path",
-            str(vlc_SNAPSHOT_DIR),
-            "--snapshot-format",
-            "png",
-            "--no-snapshot-preview",
-        ],
-        env=vlc_get_english_environment(),
-    )
+    try:
+        vlc_vlc_process = subprocess.Popen(
+            [
+                vlc_path,
+                "--qt-start-minimized",
+                "--qt-minimal-view",
+                "--extraintf",
+                "http",
+                "--http-host",
+                vlc_VLC_HTTP_HOST,
+                "--http-port",
+                str(http_port),
+                "--http-password",
+                http_password,
+                "--qt-continue=2",
+                "--qt-notification=0",
+                "--no-video-title-show",
+                "--no-qt-privacy-ask",
+                "--no-qt-error-dialogs",
+                "--no-qt-updates-notif",
+                "--no-one-instance",
+                "--no-one-instance-when-started-from-file",
+                "--loop",
+                # Snapshots are only used to measure the video's real shape.
+                "--snapshot-path",
+                str(vlc_SNAPSHOT_DIR),
+                "--snapshot-format",
+                "png",
+                "--no-snapshot-preview",
+            ],
+            env=vlc_get_english_environment(),
+        )
+    except OSError as error:
+        raise vlc_PluginError(
+            "VLC could not be opened. Try reinstalling VLC from videolan.org.",
+            f"Starting {vlc_path} failed: {error}",
+        )
 
     print(f"Started VLC process with PID {vlc_vlc_process.pid}.")
     vlc_current_media_url = media_url
@@ -7298,16 +7857,21 @@ def vlc_open_vlc_with_media(media_url, custom_vlc_path=None):
         except requests.RequestException:
             time.sleep(0.25)
     else:
-        vlc_vlc_process.terminate()
-        vlc_vlc_process = None
-        raise RuntimeError("VLC opened, but its HTTP interface did not respond.")
+        vlc_close_vlc_after_failed_start()
+        raise vlc_PluginError(
+            "VLC opened but did not respond to the plugin. Close any open VLC "
+            "windows and try again.",
+            "VLC's web interface did not respond within 10 seconds.",
+        )
 
     vlc_vlc_window_handle = vlc_wait_for_process_window(vlc_vlc_process.pid)
     if not vlc_vlc_window_handle:
-        vlc_vlc_process.terminate()
-        vlc_vlc_process = None
-        raise RuntimeError(
-            "VLC started, but its main window could not be found."
+        pid = vlc_vlc_process.pid
+        vlc_close_vlc_after_failed_start()
+        raise vlc_PluginError(
+            "VLC opened but its window could not be found. Close any open VLC "
+            "windows and try again.",
+            f"No visible window was found for VLC process {pid} within 15 seconds.",
         )
 
     title = win32gui.GetWindowText(vlc_vlc_window_handle)
@@ -7979,7 +8543,12 @@ def vlc_initialize_plugin(preferences):
 
     print("Waiting for VLC to begin playing...")
     if not vlc_wait_for_vlc_playing():
-        raise RuntimeError("VLC did not begin displaying video before timeout.")
+        vlc_close_vlc_after_failed_start()
+        raise vlc_PluginError(
+            'VLC could not play your video. Check the "Video URL" in the plugin '
+            "settings. It may be mistyped, offline, or in a format VLC can't play.",
+            f"VLC did not start displaying video within 60 seconds. Media URL: {media_url}",
+        )
 
     vlc_prepare_display_dimensions()
     vlc_update_current_media_audio_status()
@@ -7987,7 +8556,11 @@ def vlc_initialize_plugin(preferences):
 
     hwnd = vlc_get_vlc_window()
     if not hwnd:
-        raise RuntimeError("VLC could not be opened.")
+        vlc_close_vlc_after_failed_start()
+        raise vlc_PluginError(
+            "VLC closed while it was starting. Try again.",
+            "The VLC window or process was gone after it started playing.",
+        )
 
     vlc_make_borderless(hwnd)
 
@@ -8183,6 +8756,32 @@ async def vlc_send_manifest(websocket):
 
 
 async def vlc_handle_message(websocket, message):
+    """Handle a message, showing the user a simple explanation if anything fails."""
+    message_type = message.get("type") if isinstance(message, dict) else None
+
+    try:
+        await vlc_handle_extension_message(websocket, message)
+        return
+
+    except vlc_PluginError as error:
+        display, debug = error.display, error.debug
+
+    except requests.RequestException as error:
+        display, debug = vlc_LOST_VLC_MESSAGE, f"{type(error).__name__}: {error}"
+
+    except Exception:
+        display, debug = vlc_UNEXPECTED_ERROR_MESSAGE, traceback.format_exc()
+
+    print(f"Plugin error: {display}\n{debug}")
+
+    # Close a VLC that couldn't be set up, so trying again starts fresh.
+    if message_type == "init":
+        await asyncio.to_thread(vlc_close_vlc_after_failed_start)
+
+    await vlc_send_status(websocket, display, debug, "error", 15000)
+
+
+async def vlc_handle_extension_message(websocket, message):
     """Handle VLC as a normal Party Pack WebSocket overlay plugin."""
     global vlc_is_commercial_state
     global vlc_history_saving_disabled
@@ -8193,7 +8792,14 @@ async def vlc_handle_message(websocket, message):
         await vlc_send_manifest(websocket)
         return
 
-    preferences = vlc_read_preferences(message)
+    try:
+        preferences = vlc_read_preferences(message)
+    except (KeyError, TypeError, ValueError, AttributeError) as error:
+        raise vlc_PluginError(
+            "The plugin received settings it couldn't read. Make sure the "
+            "extension and plugin are both up to date.",
+            f"Invalid request data ({type(error).__name__}): {error}",
+        )
     plugin_preferences = preferences.get("custom_overlay_plugin_preferences", {})
     disable_history = bool(plugin_preferences.get("clearAndDisableHistory", False))
     if disable_history and not vlc_history_saving_disabled:
@@ -8219,11 +8825,19 @@ async def vlc_handle_message(websocket, message):
 
     if message_type == "commercial_state_change":
         if not await asyncio.to_thread(vlc_wait_for_setup_complete):
-            raise RuntimeError("VLC setup did not complete before timeout.")
+            raise vlc_PluginError(
+                "VLC isn't ready. It may still be starting, or it may have "
+                "failed to start. Wait a moment, or stop and restart the extension.",
+                "VLC setup did not complete within 30 seconds.",
+            )
 
         hwnd = vlc_get_vlc_window()
         if not hwnd:
-            raise RuntimeError("Could not find VLC window.")
+            raise vlc_PluginError(
+                "The VLC window was closed. Stop and restart the extension to "
+                "reopen VLC.",
+                "The VLC window could not be found (VLC may have been closed).",
+            )
 
         vlc_is_commercial_state = bool(message.get("data", {}).get("isCommercialState", False))
 

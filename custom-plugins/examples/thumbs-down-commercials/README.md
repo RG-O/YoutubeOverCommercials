@@ -40,6 +40,14 @@ or report any issues or enhancement requests on the [issues tab](https://github.
 
 ## Changelog
 
+### Version 1.1.2
+
+- Errors now show a short explanation of what went wrong (like the camera not opening, the camera no longer sending video, or the gesture model failing to download) instead of the plugin quietly stopping
+- Errors now stay shown instead of being replaced when the commercial state changes
+- A damaged or partly downloaded gesture model is now downloaded again the next time the plugin starts
+- Fixed an invalid message from the extension disconnecting the plugin
+- More technical error details are now available in the browser console when debug mode is turned on
+
 ### Version 1.1.1
 
 - Improved responsiveness by reading the camera and recognizing gestures in the background

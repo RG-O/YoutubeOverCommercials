@@ -40,6 +40,13 @@ or report any issues or enhancement requests on the [issues tab](https://github.
 
 ## Changelog
 
+### Version 1.0.3
+
+- Errors now show a short explanation of what went wrong (like the microphone not working or the voice model failing to download) instead of the plugin quietly stopping
+- Errors now stay shown instead of being replaced when the commercial state changes
+- Fixed the plugin not listening again after an error until it was fully restarted
+- More technical error details are now available in the browser console when debug mode is turned on
+
 ### Version 1.0.2
 
 - Fixed the plugin freezing (along with other Plugin Party Pack plugins) if the microphone stops sending audio

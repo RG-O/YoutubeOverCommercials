@@ -2,6 +2,7 @@ import asyncio
 import ctypes
 import json
 import time
+import traceback
 
 import websockets
 import win32api
@@ -15,7 +16,7 @@ PLUGIN_PROTOCOL_VERSION = 1 # DO NOT TOUCH
 
 PLUGIN_NAME = "Overlay Any Window"
 PLUGIN_ID = "overlay-any-window" # Must be unique
-PLUGIN_VERSION = "1.1.1"
+PLUGIN_VERSION = "1.1.2"
 
 PORT = 64146
 SPACEBAR_KEY = 0x20
@@ -23,6 +24,10 @@ DWMWA_CLOAKED = 14
 GA_ROOT = 2
 FRONT_CHECK_ATTEMPTS = 5
 FRONT_CHECK_DELAY_SECONDS = 0.1
+ERROR_MESSAGE_DISPLAY_MILLISECONDS = 15000
+# Windows error codes
+ERROR_ACCESS_DENIED = 5
+ERROR_INVALID_WINDOW_HANDLE = 1400
 FOCUS_MESSAGE_DISPLAY_MILLISECONDS = 12000
 
 # Results of trying to show the overlay window in front of the browser.
@@ -696,10 +701,69 @@ async def handle_message(websocket, message):
     # Moving, showing, and muting windows includes short waits for windows to
     # settle, so it runs on a worker thread. This keeps the WebSocket (and, in
     # the Party Pack, every other plugin) responsive in the meantime.
-    statuses = await asyncio.to_thread(process_message_with_com, message)
+    try:
+        statuses = await asyncio.to_thread(process_message_with_com, message)
+    except Exception as error:
+        display, debug = describe_error(error, message)
+        print(f"Plugin error: {display}\n{debug}")
+        statuses = [{
+            "display": display,
+            "debug": debug,
+            "display_type": "error",
+            "display_time": ERROR_MESSAGE_DISPLAY_MILLISECONDS,
+        }]
 
     for status in statuses:
         await send_status(websocket, **status)
+
+
+def describe_error(error, message):
+    """Explain an error in simple terms (display) with technical details (debug).
+
+    Call this from inside an except block so the traceback is available.
+    """
+    debug = traceback.format_exc()
+
+    try:
+        window_title = get_overlay_settings(message)["window_title"]
+    except Exception:
+        window_title = ""
+    window_name = f'"{window_title}"' if window_title else "the selected window"
+
+    if isinstance(error, win32gui.error):
+        if error.winerror == ERROR_ACCESS_DENIED:
+            display = (
+                f"Windows did not let the plugin move {window_name}. If that "
+                "app is running as administrator, run this plugin as "
+                "administrator too."
+            )
+        elif error.winerror == ERROR_INVALID_WINDOW_HANDLE:
+            display = (
+                f"{window_name} was closed. Open it again, or choose a "
+                "different window in the plugin settings."
+            )
+        else:
+            display = (
+                f"Could not move or show {window_name}. It may have been "
+                "closed. Try choosing it again in the plugin settings."
+            )
+
+    # Muting uses pycaw, which reports problems as COM errors.
+    elif type(error).__name__ == "COMError":
+        display = (
+            f"Could not mute or unmute the app that owns {window_name}. Try "
+            'turning off "Mute window program during commercials" in the '
+            "plugin settings."
+        )
+
+    else:
+        display = (
+            "Something unexpected went wrong. Try stopping and restarting the "
+            "extension. If it keeps happening, turn on debug mode in the "
+            "extension to see the details."
+        )
+
+    return f"Overlay Any Window: {display}", debug
 
 
 def process_message_with_com(message):
@@ -744,8 +808,13 @@ def process_message(message):
 
     if not window_title:
         statuses.append({
-            "display": "No window selected",
+            "display": (
+                "Overlay Any Window: No window is selected. Choose one in the "
+                "plugin settings."
+            ),
             "debug": "The window-title preference is empty.",
+            "display_type": "error",
+            "display_time": ERROR_MESSAGE_DISPLAY_MILLISECONDS,
         })
         return statuses
 
@@ -753,8 +822,13 @@ def process_message(message):
 
     if hwnd is None:
         statuses.append({
-            "display": f'Could not find "{window_title}"',
+            "display": (
+                f'Overlay Any Window: Could not find "{window_title}". Make sure '
+                "it's open, or choose a different window in the plugin settings."
+            ),
             "debug": f'Could not find a visible window titled "{window_title}".',
+            "display_type": "error",
+            "display_time": ERROR_MESSAGE_DISPLAY_MILLISECONDS,
         })
         return statuses
 

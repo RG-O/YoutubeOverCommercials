@@ -38,6 +38,12 @@ or report any issues or enhancement requests on the [issues tab](https://github.
 
 ## Changelog
 
+### Version 1.1.2
+
+- Errors now explain in simple terms what went wrong and how to fix it (like VLC not being installed, your video not being able to play, or losing connection to VLC) instead of just saying the plugin had a problem
+- More technical error details are now available in the browser console when debug mode is turned on
+- Fixed VLC being left open when the plugin fails to start
+
 ### Version 1.1.1
 
 - Fixed black bars showing around some videos (like DVD rips and TV recordings) by measuring the size VLC actually displays them at

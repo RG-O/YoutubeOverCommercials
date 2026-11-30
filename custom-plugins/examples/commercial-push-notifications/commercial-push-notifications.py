@@ -1,6 +1,7 @@
 import asyncio
 import json
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -12,9 +13,19 @@ PLUGIN_PROTOCOL_VERSION = 1  # DO NOT TOUCH
 
 PLUGIN_NAME = "Commercial Push Notifications"
 PLUGIN_ID = "ntfy-commercial-notifications"  # Must be unique
-PLUGIN_VERSION = "1.0.0"
+PLUGIN_VERSION = "1.0.1"
 
 PORT = 64146
+
+UNEXPECTED_ERROR_MESSAGE = (
+    "Commercial Push Notifications: Something unexpected went wrong. Try "
+    "stopping and restarting the extension. If it keeps happening, turn on "
+    "debug mode in the extension to see the details."
+)
+INVALID_MESSAGE_MESSAGE = (
+    "Commercial Push Notifications received a message it couldn't read. Make "
+    "sure the extension and plugin are both up to date."
+)
 
 clients = set()
 
@@ -35,20 +46,8 @@ async def handle_client(websocket):
 
                 await send_status(
                     websocket,
-                    "Plugin received an invalid message",
+                    INVALID_MESSAGE_MESSAGE,
                     f"Could not decode the message as JSON: {error}",
-                    display_type="error",
-                )
-
-            except Exception as error:
-                # Catch unexpected message-processing errors so the plugin
-                # stays running instead of crashing.
-                print("Error while handling message:", error)
-
-                await send_status(
-                    websocket,
-                    "Plugin message error",
-                    f"An unexpected error occurred while handling a message: {error}",
                     display_type="error",
                 )
 
@@ -64,11 +63,23 @@ async def handle_client(websocket):
 
 
 async def handle_message(ws, msg):
+    """Handle a message, showing the user a simple explanation if anything fails."""
+    try:
+        await handle_extension_message(ws, msg)
+    except Exception:
+        # Catch unexpected errors so the plugin stays running instead of
+        # crashing.
+        debug = traceback.format_exc()
+        print(f"Plugin error: {UNEXPECTED_ERROR_MESSAGE}\n{debug}")
+        await send_status(ws, UNEXPECTED_ERROR_MESSAGE, debug, display_type="error")
+
+
+async def handle_extension_message(ws, msg):
     # Make sure the message contains the fields we expect.
     if not isinstance(msg, dict):
         await send_status(
             ws,
-            "Invalid plugin message",
+            INVALID_MESSAGE_MESSAGE,
             "The message received from the extension was not a JSON object.",
             display_type="error",
         )
@@ -79,7 +90,7 @@ async def handle_message(ws, msg):
     if not message_type:
         await send_status(
             ws,
-            "Invalid plugin message",
+            INVALID_MESSAGE_MESSAGE,
             "The message did not contain a 'type' field.",
             display_type="error",
         )
@@ -126,7 +137,7 @@ async def handle_message(ws, msg):
         if not topic:
             await send_status(
                 ws,
-                "ntfy topic is not set",
+                "No ntfy Topic is set. Enter one in the plugin settings to get notifications.",
                 "Enter an ntfy topic in the plugin preferences before notifications can be sent.",
                 display_type="error",
             )
@@ -211,7 +222,7 @@ async def handle_message(ws, msg):
             # This should normally never happen, but it is safer to handle it.
             await send_status(
                 ws,
-                "Invalid commercial state received",
+                INVALID_MESSAGE_MESSAGE,
                 (
                     "The commercial_state_change message did not contain "
                     "a valid True or False isCommercialState value."
@@ -257,7 +268,7 @@ async def send_ntfy_notification(
     if not topic:
         await send_status(
             ws,
-            "Could not send ntfy notification",
+            "Notification not sent: no ntfy Topic is set. Enter one in the plugin settings.",
             (
                 f"The {notification_name} notification was not sent because "
                 "the ntfy topic is empty. Enter a topic in the plugin preferences."
@@ -270,7 +281,10 @@ async def send_ntfy_notification(
     if not server:
         await send_status(
             ws,
-            "Could not send ntfy notification",
+            (
+                "Notification not sent: the ntfy Server setting is empty. Enter "
+                "one in the plugin settings, like https://ntfy.sh"
+            ),
             (
                 f"The {notification_name} notification was not sent because "
                 "the ntfy server is empty."
@@ -339,9 +353,25 @@ async def send_ntfy_notification(
 
         print(debug_message)
 
+        if error.code in (401, 403):
+            display = (
+                "ntfy didn't allow the notification because this topic is "
+                "protected. Choose a different ntfy Topic in the plugin settings."
+            )
+        elif error.code == 429:
+            display = (
+                "ntfy is limiting how many notifications can be sent right now. "
+                "Try again later."
+            )
+        else:
+            display = (
+                f"ntfy couldn't send the notification (error {error.code}). "
+                "Check the ntfy Server setting, or try again later."
+            )
+
         await send_status(
             ws,
-            f"ntfy error: HTTP {error.code}",
+            display,
             debug_message,
             display_type="error",
         )
@@ -357,7 +387,10 @@ async def send_ntfy_notification(
 
         await send_status(
             ws,
-            "Could not connect to ntfy",
+            (
+                "Could not reach the ntfy server. Check your internet connection "
+                "and the ntfy Server setting."
+            ),
             debug_message,
             display_type="error",
         )
@@ -372,7 +405,7 @@ async def send_ntfy_notification(
 
         await send_status(
             ws,
-            "ntfy request timed out",
+            "The ntfy server took too long to respond. Try again later.",
             debug_message,
             display_type="error",
         )
@@ -389,7 +422,10 @@ async def send_ntfy_notification(
 
         await send_status(
             ws,
-            "Could not send ntfy notification",
+            (
+                "Could not send the notification. Turn on debug mode in the "
+                "extension to see why."
+            ),
             debug_message,
             display_type="error",
         )

@@ -10,7 +10,7 @@ Overlay Plugins:
 
 - [VLC Over Commercials](/custom-plugins/examples/vlc-over-commercials) - Automatically play anything you would like from your PC's VLC player over top of commercials (requires install of VLC)
 - [Overlay Any Window](/custom-plugins/examples/overlay-any-window) - Have literally any open window on your PC be shown over top of commercials
-- [Commercial Push Notifications](examples/commercial-push-notifications) - Send notifications to your phone when commercials start and end
+- [Commercial Push Notifications](/custom-plugins/examples/commercial-push-notifications) - Send notifications to your phone when commercials start and end
 
 Detection/Trigger Plugins:
 

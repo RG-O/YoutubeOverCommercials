@@ -8,6 +8,7 @@ from vosk import Model, KaldiRecognizer
 import os
 import re
 import shutil
+import traceback
 import urllib.request
 import zipfile
 
@@ -15,7 +16,7 @@ PLUGIN_PROTOCOL_VERSION = 1 # DO NOT TOUCH
 
 PLUGIN_NAME = "Voice Commercial Trigger"
 PLUGIN_ID = "speak-keyword-trigger-plugin" # Must be unique
-PLUGIN_VERSION = "1.0.2"
+PLUGIN_VERSION = "1.0.3"
 
 PORT = 64145
 
@@ -45,12 +46,32 @@ COOLDOWN = 3.0
 # again whether listening should stop.
 AUDIO_WAIT_SECONDS = 0.5
 
+UNEXPECTED_ERROR_MESSAGE = (
+    "⚠️ Voice plugin error. Restart it, or turn on debug mode for details."
+)
+
+
+class PluginError(Exception):
+    """An error with a simple explanation for the user and technical details.
+
+    display is shown to the user in the browser. debug has the technical
+    details, which the extension logs to the console in debug mode.
+    """
+
+    def __init__(self, display, debug=None):
+        super().__init__(display)
+        self.display = display
+        self.debug = debug or display
+
 # --------------------------------------------------
 # Global state
 # --------------------------------------------------
 
 listening_task = None
 listening_active = asyncio.Event()
+
+# (display, debug) of the error that stopped listening, if any.
+listening_error = None
 audio_queue = queue.Queue()
 
 current_is_commercial = None
@@ -147,10 +168,10 @@ async def ensure_vosk_model(ws):
 
     except Exception as error:
         print(f"Could not download or extract the Vosk model: {error}")
-        await send_status(
+        await report_listening_error(
             ws,
-            "Voice model download failed",
-            str(error),
+            "⚠️ Voice model download failed. Check your internet and restart the plugin.",
+            f"Downloading {MODEL_URL} failed: {error}",
         )
 
         # Remove an incomplete model folder so the next run can retry cleanly.
@@ -362,7 +383,14 @@ async def listen_loop(ws):
         # Loading the model takes a few seconds, so it runs on a worker thread
         # to keep the WebSocket (and, in the Party Pack, every other plugin)
         # responsive in the meantime.
-        model = await asyncio.to_thread(Model, MODEL_PATH)
+        try:
+            model = await asyncio.to_thread(Model, MODEL_PATH)
+        except Exception as error:
+            raise PluginError(
+                '⚠️ Voice model won\'t load. Delete the plugin\'s "model" '
+                "folder and restart to download it again.",
+                f"Loading the Vosk model at {MODEL_PATH} failed: {error}",
+            )
 
         recognizer = KaldiRecognizer(model, 16000)
 
@@ -409,6 +437,31 @@ async def listen_loop(ws):
     except asyncio.CancelledError:
         print("listen_loop shutting down")
         raise
+
+    except PluginError as error:
+        await report_listening_error(ws, error.display, error.debug)
+
+    except sd.PortAudioError as error:
+        await report_listening_error(
+            ws,
+            (
+                "⚠️ Can't use your microphone. Check it's plugged in and "
+                "allowed in Windows privacy settings."
+            ),
+            f"Opening the default microphone failed: {error}\n\n{traceback.format_exc()}",
+        )
+
+    except Exception:
+        await report_listening_error(ws, UNEXPECTED_ERROR_MESSAGE, traceback.format_exc())
+
+
+async def report_listening_error(ws, display, debug):
+    """Show why listening stopped, and keep showing it until listening restarts."""
+    global listening_error
+
+    print(f"Plugin error: {display}\n{debug}")
+    listening_error = (display, debug)
+    await send_status(ws, display, debug)
 
 # --------------------------------------------------
 # WebSocket handling
@@ -457,7 +510,17 @@ async def handle_client(websocket):
 # --------------------------------------------------
 
 async def handle_message(ws, msg):
-    global listening_task, current_is_commercial
+    """Handle a message, showing the user a simple explanation if anything fails."""
+    try:
+        await handle_extension_message(ws, msg)
+    except Exception:
+        debug = traceback.format_exc()
+        print(f"Plugin error: {UNEXPECTED_ERROR_MESSAGE}\n{debug}")
+        await send_status(ws, UNEXPECTED_ERROR_MESSAGE, debug)
+
+
+async def handle_extension_message(ws, msg):
+    global listening_task, current_is_commercial, listening_error
 
     message_type = msg.get("type")
     data = msg.get("data", {})
@@ -484,8 +547,11 @@ async def handle_message(ws, msg):
 
         listening_active.set()
 
-        if not listening_task:
+        # Also restart it if it stopped because of an error (like a missing
+        # microphone), so restarting the extension tries again.
+        if not listening_task or listening_task.done():
             print("Starting listening task")
+            listening_error = None
             listening_task = asyncio.create_task(listen_loop(ws))
 
     elif message_type == "commercial_state_change":
@@ -496,7 +562,11 @@ async def handle_message(ws, msg):
         if current_is_commercial:
             new_display = "\U0001F5E3 " + get_all_emojis_for_action("content")
 
-        await send_status(ws, new_display, "update display")
+        # Keep showing the error if listening stopped because of one.
+        if listening_error:
+            await send_status(ws, *listening_error)
+        else:
+            await send_status(ws, new_display, "update display")
 
     elif message_type == "browser_fullscreen_state_change":
         print("Fullscreen:", msg["data"]["isFullscreen"])

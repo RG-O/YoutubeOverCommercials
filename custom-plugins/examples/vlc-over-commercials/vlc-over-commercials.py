@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import traceback
 from pathlib import Path
 
 import requests
@@ -28,7 +29,7 @@ PLUGIN_PROTOCOL_VERSION = 1  # DO NOT TOUCH
 
 PLUGIN_NAME = "VLC Over Commercials"
 PLUGIN_ID = "vlc-over-commercials"
-PLUGIN_VERSION = "1.1.1"
+PLUGIN_VERSION = "1.1.2"
 
 
 # -----------------------------------------------------------------------------
@@ -54,6 +55,35 @@ SNAPSHOT_TIMEOUT_SECONDS = 3
 SNAPSHOT_RETRY_SECONDS = 30
 # VLC shows the snapshot file name on top of the video for about a second.
 SNAPSHOT_OSD_SECONDS = 1.2
+
+
+# -----------------------------------------------------------------------------
+# Errors shown to the user
+# -----------------------------------------------------------------------------
+
+
+class PluginError(Exception):
+    """An error with a simple explanation for the user and technical details.
+
+    display is shown to the user in the browser. debug has the technical
+    details, which the extension logs to the console in debug mode.
+    """
+
+    def __init__(self, display, debug=None):
+        super().__init__(display)
+        self.display = display
+        self.debug = debug or display
+
+
+LOST_VLC_MESSAGE = (
+    "Lost connection to VLC. If VLC was closed, stop and restart the "
+    "extension to reopen it."
+)
+UNEXPECTED_ERROR_MESSAGE = (
+    "Something unexpected went wrong. Try stopping and restarting the "
+    "extension. If it keeps happening, turn on debug mode in the extension "
+    "to see the details."
+)
 
 
 # -----------------------------------------------------------------------------
@@ -152,7 +182,12 @@ def find_vlc_exe(custom_path=None):
             custom_path = os.path.join(custom_path, "vlc.exe")
         if os.path.isfile(custom_path):
             return custom_path
-        raise FileNotFoundError(f"Could not find VLC at the custom path: {custom_path}")
+        raise PluginError(
+            'Could not find VLC at the location in the "Special VLC Application '
+            'Path" setting. Check the location, or leave that setting blank to '
+            "look in the usual place.",
+            f"No vlc.exe found at the custom path: {custom_path}",
+        )
 
     possible_paths = [
         r"C:\Program Files\VideoLAN\VLC\vlc.exe",
@@ -438,7 +473,10 @@ def switch_vlc_media(media_url, preserve_state=True, resume_time=None):
 
         current_media_url = media_url
 
-        wait_for_vlc_playing(timeout=30)
+        if not wait_for_vlc_playing(timeout=30):
+            print(f"VLC did not start playing: {media_url}")
+            return False
+
         prepare_display_dimensions()
         update_current_media_audio_status()
 
@@ -475,7 +513,14 @@ def update_media_url_if_changed(preferences):
     if media_url == current_media_url:
         return False
 
-    return switch_vlc_media(media_url, preserve_state=True)
+    if not switch_vlc_media(media_url, preserve_state=True):
+        raise PluginError(
+            'VLC could not play the new video. Check the "Video URL" in the plugin '
+            "settings. It may be mistyped, offline, or in a format VLC can't play.",
+            f"VLC did not start displaying video within 30 seconds. Media URL: {media_url}",
+        )
+
+    return True
 
 
 def reset_unhealthy_media(reason):
@@ -680,6 +725,22 @@ def get_english_environment():
     return environment
 
 
+def close_vlc_after_failed_start():
+    """Close VLC when it couldn't be set up, so trying again starts fresh."""
+    global vlc_process
+    global vlc_window_handle
+    global vlc_http_url
+    global vlc_http_auth
+
+    if vlc_process and vlc_process.poll() is None:
+        vlc_process.terminate()
+
+    vlc_process = None
+    vlc_window_handle = None
+    vlc_http_url = None
+    vlc_http_auth = None
+
+
 def open_vlc_with_media(media_url, custom_vlc_path=None):
     """Start VLC and remember the main window owned by that process."""
     global vlc_process
@@ -690,8 +751,11 @@ def open_vlc_with_media(media_url, custom_vlc_path=None):
 
     vlc_path = find_vlc_exe(custom_vlc_path)
     if not vlc_path:
-        raise FileNotFoundError(
-            "Could not find vlc.exe in Program Files or Program Files (x86)."
+        raise PluginError(
+            "Could not find VLC on this PC. Install VLC from videolan.org, or "
+            'enter where it is installed in the "Special VLC Application Path" '
+            "setting.",
+            "vlc.exe was not found in Program Files or Program Files (x86).",
         )
 
     clear_snapshots()
@@ -701,37 +765,43 @@ def open_vlc_with_media(media_url, custom_vlc_path=None):
     vlc_http_url = f"http://{VLC_HTTP_HOST}:{http_port}/requests/status.json"
     vlc_http_auth = ("", http_password)
 
-    vlc_process = subprocess.Popen(
-        [
-            vlc_path,
-            "--qt-start-minimized",
-            "--qt-minimal-view",
-            "--extraintf",
-            "http",
-            "--http-host",
-            VLC_HTTP_HOST,
-            "--http-port",
-            str(http_port),
-            "--http-password",
-            http_password,
-            "--qt-continue=2",
-            "--qt-notification=0",
-            "--no-video-title-show",
-            "--no-qt-privacy-ask",
-            "--no-qt-error-dialogs",
-            "--no-qt-updates-notif",
-            "--no-one-instance",
-            "--no-one-instance-when-started-from-file",
-            "--loop",
-            # Snapshots are only used to measure the video's real shape.
-            "--snapshot-path",
-            str(SNAPSHOT_DIR),
-            "--snapshot-format",
-            "png",
-            "--no-snapshot-preview",
-        ],
-        env=get_english_environment(),
-    )
+    try:
+        vlc_process = subprocess.Popen(
+            [
+                vlc_path,
+                "--qt-start-minimized",
+                "--qt-minimal-view",
+                "--extraintf",
+                "http",
+                "--http-host",
+                VLC_HTTP_HOST,
+                "--http-port",
+                str(http_port),
+                "--http-password",
+                http_password,
+                "--qt-continue=2",
+                "--qt-notification=0",
+                "--no-video-title-show",
+                "--no-qt-privacy-ask",
+                "--no-qt-error-dialogs",
+                "--no-qt-updates-notif",
+                "--no-one-instance",
+                "--no-one-instance-when-started-from-file",
+                "--loop",
+                # Snapshots are only used to measure the video's real shape.
+                "--snapshot-path",
+                str(SNAPSHOT_DIR),
+                "--snapshot-format",
+                "png",
+                "--no-snapshot-preview",
+            ],
+            env=get_english_environment(),
+        )
+    except OSError as error:
+        raise PluginError(
+            "VLC could not be opened. Try reinstalling VLC from videolan.org.",
+            f"Starting {vlc_path} failed: {error}",
+        )
 
     print(f"Started VLC process with PID {vlc_process.pid}.")
     current_media_url = media_url
@@ -745,16 +815,21 @@ def open_vlc_with_media(media_url, custom_vlc_path=None):
         except requests.RequestException:
             time.sleep(0.25)
     else:
-        vlc_process.terminate()
-        vlc_process = None
-        raise RuntimeError("VLC opened, but its HTTP interface did not respond.")
+        close_vlc_after_failed_start()
+        raise PluginError(
+            "VLC opened but did not respond to the plugin. Close any open VLC "
+            "windows and try again.",
+            "VLC's web interface did not respond within 10 seconds.",
+        )
 
     vlc_window_handle = wait_for_process_window(vlc_process.pid)
     if not vlc_window_handle:
-        vlc_process.terminate()
-        vlc_process = None
-        raise RuntimeError(
-            "VLC started, but its main window could not be found."
+        pid = vlc_process.pid
+        close_vlc_after_failed_start()
+        raise PluginError(
+            "VLC opened but its window could not be found. Close any open VLC "
+            "windows and try again.",
+            f"No visible window was found for VLC process {pid} within 15 seconds.",
         )
 
     title = win32gui.GetWindowText(vlc_window_handle)
@@ -1426,7 +1501,12 @@ def initialize_plugin(preferences):
 
     print("Waiting for VLC to begin playing...")
     if not wait_for_vlc_playing():
-        raise RuntimeError("VLC did not begin displaying video before timeout.")
+        close_vlc_after_failed_start()
+        raise PluginError(
+            'VLC could not play your video. Check the "Video URL" in the plugin '
+            "settings. It may be mistyped, offline, or in a format VLC can't play.",
+            f"VLC did not start displaying video within 60 seconds. Media URL: {media_url}",
+        )
 
     prepare_display_dimensions()
     update_current_media_audio_status()
@@ -1434,7 +1514,11 @@ def initialize_plugin(preferences):
 
     hwnd = get_vlc_window()
     if not hwnd:
-        raise RuntimeError("VLC could not be opened.")
+        close_vlc_after_failed_start()
+        raise PluginError(
+            "VLC closed while it was starting. Try again.",
+            "The VLC window or process was gone after it started playing.",
+        )
 
     make_borderless(hwnd)
 
@@ -1535,15 +1619,40 @@ def end_plugin():
 app = Flask(__name__)
 
 
+def get_error_response(display, debug, http_status=500):
+    """Build the response that shows an error to the user in the browser."""
+    print(f"Plugin error: {display}\n{debug}")
+
+    return jsonify(
+        {
+            "status": "error",
+            "message": f"Message from VLC Over Commercials plugin: {display}",
+            # Logged to the browser console when the extension is in debug mode.
+            "debug": debug,
+            "messageDisplayTime": 15000,
+        }
+    ), http_status
+
+
 @app.route("/custom-plugin-overlay-api", methods=["POST"])
 def custom_plugin_overlay():
     global is_commercial_state
     global history_saving_disabled
 
+    request_type = None
+
     try:
         data = request.get_json(silent=True) or {}
         request_type = data.get("type")
-        preferences = read_preferences(data)
+
+        try:
+            preferences = read_preferences(data)
+        except (KeyError, TypeError, ValueError, AttributeError) as error:
+            raise PluginError(
+                "The plugin received settings it couldn't read. Make sure the "
+                "extension and plugin are both up to date.",
+                f"Invalid request data ({type(error).__name__}): {error}",
+            )
         plugin_preferences = preferences.get("custom_overlay_plugin_preferences", {})
         disable_history = bool(plugin_preferences.get("clearAndDisableHistory", False))
         if disable_history and not history_saving_disabled:
@@ -1554,18 +1663,19 @@ def custom_plugin_overlay():
 
         if request_type == "commercial_state_change":
             if not wait_for_setup_complete():
-                return jsonify(
-                    {
-                        "status": "error",
-                        "message": "VLC setup did not complete before timeout.",
-                    }
-                ), 500
+                raise PluginError(
+                    "VLC isn't ready. It may still be starting, or it may have "
+                    "failed to start. Wait a moment, or stop and restart the extension.",
+                    "VLC setup did not complete within 30 seconds.",
+                )
 
             hwnd = get_vlc_window()
             if not hwnd:
-                return jsonify(
-                    {"status": "error", "message": "Could not find VLC window."}
-                ), 500
+                raise PluginError(
+                    "The VLC window was closed. Stop and restart the extension to "
+                    "reopen VLC.",
+                    "The VLC window could not be found (VLC may have been closed).",
+                )
 
             is_commercial = bool(
                 data.get("data", {}).get("isCommercialState", False)
@@ -1626,23 +1736,29 @@ def custom_plugin_overlay():
             end_plugin()
 
         else:
-            return jsonify(
-                {
-                    "status": "error",
-                    "message": f"Unknown request type: {request_type}",
-                }
-            ), 400
+            return get_error_response(
+                "The plugin received a request it doesn't understand. Make sure "
+                "the extension and plugin are both up to date.",
+                f"Unknown request type: {request_type}",
+                400,
+            )
 
         return jsonify({"status": "ok"})
 
-    except (requests.RequestException, RuntimeError, FileNotFoundError) as error:
-        print(f"Plugin error: {error}")
-        return jsonify({"status": "error", "message": str(error)}), 500
-    except (KeyError, TypeError, ValueError) as error:
-        print(f"Invalid request data: {error}")
-        return jsonify(
-            {"status": "error", "message": f"Invalid request data: {error}"}
-        ), 400
+    except PluginError as error:
+        if request_type == "init":
+            close_vlc_after_failed_start()
+        return get_error_response(error.display, error.debug)
+
+    except requests.RequestException as error:
+        if request_type == "init":
+            close_vlc_after_failed_start()
+        return get_error_response(LOST_VLC_MESSAGE, f"{type(error).__name__}: {error}")
+
+    except Exception:
+        if request_type == "init":
+            close_vlc_after_failed_start()
+        return get_error_response(UNEXPECTED_ERROR_MESSAGE, traceback.format_exc())
 
 
 @app.route("/plugin-manifest", methods=["GET"])

@@ -77,6 +77,15 @@ VLC Over Commercials plugin (also included in the Plugin Party Pack).
 If you need any help feel free to reach out on the [extension discord](/README.md#discord) 
 or report any issues or enhancement requests on the [issues tab](https://github.com/RG-O/YoutubeOverCommercials/issues)
 
+## Changelog
+
+### Version 1.8.4
+
+- Errors now show a short explanation of what went wrong (like Ollama not running, the AI model not being downloaded, or not having enough memory for the AI model)
+- Unexpected errors are now shown in the status instead of disconnecting the plugin
+- Fixed an invalid message from the extension disconnecting the plugin
+- More technical error details are now available in the browser console when debug mode is turned on
+
 ## Donate
 
 If you appreciate this plugin or the Live Commercial Blocker browser extension and you would like to show your 

@@ -38,3 +38,10 @@ Install Buzzkill and/or Tasker on your phone to trigger any actions you want bas
 
 If you need any help feel free to reach out on the [extension discord](/README.md#discord) 
 or report any issues or enhancement requests on the [issues tab](https://github.com/RG-O/YoutubeOverCommercials/issues)
+
+## Changelog
+
+### Version 1.0.1
+
+- Errors now explain in simple terms what went wrong and how to fix it (like the ntfy topic being protected, too many notifications being sent, the ntfy server not being reachable, or the Topic or Server setting being empty)
+- More technical error details are now available in the browser console when debug mode is turned on

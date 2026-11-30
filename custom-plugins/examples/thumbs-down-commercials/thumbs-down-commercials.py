@@ -8,6 +8,7 @@ import os
 import cv2
 import base64
 import platform
+import traceback
 import aiohttp
 
 from pygrabber.dshow_graph import FilterGraph
@@ -19,7 +20,7 @@ PLUGIN_PROTOCOL_VERSION = 1 # DO NOT TOUCH
 
 PLUGIN_NAME = "Hand Gesture Commercial Trigger"
 PLUGIN_ID = "gesture-trigger-plugin"
-PLUGIN_VERSION = "1.1.1"
+PLUGIN_VERSION = "1.1.2"
 
 # --------------------------------------------------
 # Configuration
@@ -97,6 +98,28 @@ default_camera = None
 
 current_is_commercial = None
 last_status_display = None
+
+# (display, debug) of the error stopping gesture detection, if any.
+camera_error = None
+
+UNEXPECTED_ERROR_MESSAGE = (
+    "⚠️ Gesture plugin error. Restart it, or turn on debug mode for details."
+)
+# How long the camera can fail to send video before the user is told.
+CAMERA_FAILURE_SECONDS = 3
+
+
+class PluginError(Exception):
+    """An error with a simple explanation for the user and technical details.
+
+    display is shown to the user in the browser. debug has the technical
+    details, which the extension logs to the console in debug mode.
+    """
+
+    def __init__(self, display, debug=None):
+        super().__init__(display)
+        self.display = display
+        self.debug = debug or display
 
 gesture_group_states = {}
 
@@ -182,7 +205,19 @@ async def ensure_model_exists(ws):
         return True
 
     except Exception as error:
-        print(f"Failed to download gesture model: {error}")
+        # Remove a partly downloaded model, so it isn't mistaken for a good
+        # one next time and the download is tried again.
+        if os.path.isfile(MODEL_PATH):
+            try:
+                os.remove(MODEL_PATH)
+            except OSError:
+                pass
+
+        await report_camera_error(
+            ws,
+            "⚠️ Gesture model download failed. Check your internet and restart the plugin.",
+            f"Downloading {MODEL_URL} failed: {error}",
+        )
 
         return False
 
@@ -469,6 +504,25 @@ async def send_expected_resting_status(ws, debug="Ready"):
     )
 
     await send_status_if_changed(ws, display, debug)
+
+async def report_camera_error(ws, display, debug):
+    """Show why gesture detection stopped, and keep showing it until it recovers."""
+    global camera_error
+    global last_status_display
+
+    print(f"Plugin error: {display}\n{debug}")
+    camera_error = (display, debug)
+    last_status_display = None
+    await send_status(ws, display, debug)
+
+async def clear_camera_error(ws):
+    """Go back to the normal display once gesture detection works again."""
+    global camera_error
+    global last_status_display
+
+    camera_error = None
+    last_status_display = None
+    await send_expected_resting_status(ws, "Camera is sending video again")
 
 async def send_progress_status(ws, gesture_name, detected_count):
     display = build_gesture_display(
@@ -843,12 +897,8 @@ async def camera_loop(ws):
     debug_window_created = False
 
     try:
+        # ensure_model_exists shows the user why if this fails.
         if not await ensure_model_exists(ws):
-            await send_status(
-                ws,
-                "Model unavailable",
-                "The gesture recognition model could not be downloaded."
-            )
             return
 
         print("Loading MediaPipe model...")
@@ -871,16 +921,32 @@ async def camera_loop(ws):
             )
         )
 
-        recognizer = await run_on_camera_thread(
-            vision.GestureRecognizer.create_from_options,
-            options,
-        )
+        try:
+            recognizer = await run_on_camera_thread(
+                vision.GestureRecognizer.create_from_options,
+                options,
+            )
+        except Exception as error:
+            # The model file is probably damaged, so remove it so restarting
+            # downloads a fresh copy.
+            try:
+                os.remove(MODEL_PATH)
+            except OSError:
+                pass
+
+            raise PluginError(
+                "⚠️ Gesture model won't load. Restart the plugin to download it again.",
+                f"Loading the MediaPipe model at {MODEL_PATH} failed: {error}",
+            )
 
         cap = await run_on_camera_thread(open_camera)
 
         if not cap.isOpened():
-            print("Failed to open webcam")
-            return
+            raise PluginError(
+                "⚠️ Can't open your camera. Close other apps using it, "
+                "or pick another camera in the plugin settings.",
+                f"Camera {CAMERA_INDEX} could not be opened.",
+            )
 
         print("Camera started")
 
@@ -893,6 +959,9 @@ async def camera_loop(ws):
 
         await send_expected_resting_status(ws, "Ready")
 
+        first_failed_frame_time = None
+        is_camera_failure_reported = False
+
         while True:
             await camera_active.wait()
 
@@ -903,8 +972,29 @@ async def camera_loop(ws):
             )
 
             if frame is None:
+                # Tell the user if the camera stops sending video (for
+                # example if it was unplugged), but keep trying in case it
+                # comes back.
+                if first_failed_frame_time is None:
+                    first_failed_frame_time = time.time()
+                elif (
+                    not is_camera_failure_reported
+                    and time.time() - first_failed_frame_time >= CAMERA_FAILURE_SECONDS
+                ):
+                    is_camera_failure_reported = True
+                    await report_camera_error(
+                        ws,
+                        "⚠️ Camera stopped sending video. Check it's connected.",
+                        f"No frames from camera {CAMERA_INDEX} for {CAMERA_FAILURE_SECONDS} seconds.",
+                    )
+
                 await asyncio.sleep(0.01)
                 continue
+
+            first_failed_frame_time = None
+            if is_camera_failure_reported:
+                is_camera_failure_reported = False
+                await clear_camera_error(ws)
 
             now = time.time()
             detected_hands = []
@@ -979,8 +1069,11 @@ async def camera_loop(ws):
         print("camera_loop shutting down")
         raise
 
-    except Exception as error:
-        print(f"Camera loop error: {error}")
+    except PluginError as error:
+        await report_camera_error(ws, error.display, error.debug)
+
+    except Exception:
+        await report_camera_error(ws, UNEXPECTED_ERROR_MESSAGE, traceback.format_exc())
 
     finally:
         print("Cleaning up camera resources")
@@ -1017,7 +1110,13 @@ async def handle_client(websocket):
 
     try:
         async for message in websocket:
-            msg = json.loads(message)
+            try:
+                msg = json.loads(message)
+            except json.JSONDecodeError as error:
+                # A bad message shouldn't drop the connection to the extension.
+                print("Received invalid JSON:", error)
+                continue
+
             await handle_message(websocket, msg)
 
     except websockets.exceptions.ConnectionClosed:
@@ -1048,10 +1147,20 @@ async def handle_client(websocket):
 # --------------------------------------------------
 
 async def handle_message(ws, msg):
+    """Handle a message, showing the user a simple explanation if anything fails."""
+    try:
+        await handle_extension_message(ws, msg)
+    except Exception:
+        debug = traceback.format_exc()
+        print(f"Plugin error: {UNEXPECTED_ERROR_MESSAGE}\n{debug}")
+        await send_status(ws, UNEXPECTED_ERROR_MESSAGE, debug)
+
+async def handle_extension_message(ws, msg):
     global camera_task
     global current_is_commercial
     global last_status_display
     global is_debug_mode
+    global camera_error
 
     message_type = msg["type"]
 
@@ -1095,6 +1204,7 @@ async def handle_message(ws, msg):
             camera_task = None
 
         print("Starting camera task")
+        camera_error = None
         camera_task = asyncio.create_task(
             camera_loop(ws)
         )
@@ -1107,6 +1217,11 @@ async def handle_message(ws, msg):
         if is_debug_mode:
             print("waiting to send Commercial state updated")
             await asyncio.sleep(3)
+
+        # Keep showing the error if gesture detection stopped because of one.
+        if camera_error:
+            await send_status(ws, *camera_error)
+            return
 
         print("sending Commercial state updated")
         await send_expected_resting_status(
