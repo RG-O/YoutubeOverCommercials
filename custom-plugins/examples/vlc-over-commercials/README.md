@@ -43,6 +43,9 @@ or report any issues or enhancement requests on the [issues tab](https://github.
 - Errors now explain in simple terms what went wrong and how to fix it (like VLC not being installed, your video not being able to play, or losing connection to VLC) instead of just saying the plugin had a problem
 - More technical error details are now available in the browser console when debug mode is turned on
 - Fixed VLC being left open when the plugin fails to start
+- VLC is now automatically restarted (up to 3 tries) if it doesn't open properly or your video doesn't start playing, with a message letting you know when it is trying again (Plugin Party Pack only, the standalone plugin lets you know how many tries it took when it finishes)
+- Slow-loading videos (like large 4K videos on slower internet) are now given as long as they need to start (up to 3 minutes) as long as they are still downloading, with a message letting you know your video is loading slowly (Plugin Party Pack only)
+- A video that VLC can't open (like a mistyped URL) is now reported within seconds instead of after a minute
 
 ### Version 1.1.1
 

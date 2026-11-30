@@ -55,6 +55,18 @@ SNAPSHOT_TIMEOUT_SECONDS = 3
 SNAPSHOT_RETRY_SECONDS = 30
 # VLC shows the snapshot file name on top of the video for about a second.
 SNAPSHOT_OSD_SECONDS = 1.2
+# If VLC doesn't open properly or the video doesn't start, VLC is closed and
+# started again, up to this many tries in total.
+VLC_START_ATTEMPTS = 3
+VLC_START_RETRY_DELAY_SECONDS = 2
+# While waiting for the video to start, keep waiting as long as VLC is still
+# downloading it, so slow connections get the time they need. VLC reads in
+# blocks of about 32 KB, so on a very slow connection the downloaded amount
+# goes up in steps several seconds apart.
+PLAYBACK_STALL_TIMEOUT_SECONDS = 20  # No new data for this long means stuck.
+PLAYBACK_MAX_WAIT_SECONDS = 180  # Stop waiting even if data is still arriving.
+PLAYBACK_STOPPED_TIMEOUT_SECONDS = 5  # VLC gave up opening the video.
+PLAYBACK_SLOW_NOTICE_SECONDS = 15  # Let the user know a slow video is loading.
 
 
 # -----------------------------------------------------------------------------
@@ -67,12 +79,15 @@ class PluginError(Exception):
 
     display is shown to the user in the browser. debug has the technical
     details, which the extension logs to the console in debug mode.
+    retry_reason is set for problems starting VLC that may go away if VLC is
+    started again, and briefly says what went wrong.
     """
 
-    def __init__(self, display, debug=None):
+    def __init__(self, display, debug=None, retry_reason=None):
         super().__init__(display)
         self.display = display
         self.debug = debug or display
+        self.retry_reason = retry_reason
 
 
 LOST_VLC_MESSAGE = (
@@ -106,6 +121,8 @@ vlc_http_url = None
 vlc_http_auth = None
 original_foreground_window = None
 is_setup_complete = False
+# True while VLC is being started, including any retries.
+is_vlc_starting = False
 saved_volume = DEFAULT_VOLUME
 current_media_url = None
 current_media_has_audio = False
@@ -820,6 +837,7 @@ def open_vlc_with_media(media_url, custom_vlc_path=None):
             "VLC opened but did not respond to the plugin. Close any open VLC "
             "windows and try again.",
             "VLC's web interface did not respond within 10 seconds.",
+            retry_reason="VLC didn't respond",
         )
 
     vlc_window_handle = wait_for_process_window(vlc_process.pid)
@@ -830,6 +848,7 @@ def open_vlc_with_media(media_url, custom_vlc_path=None):
             "VLC opened but its window could not be found. Close any open VLC "
             "windows and try again.",
             f"No visible window was found for VLC process {pid} within 15 seconds.",
+            retry_reason="VLC's window couldn't be found",
         )
 
     title = win32gui.GetWindowText(vlc_window_handle)
@@ -1041,13 +1060,17 @@ def wait_for_vlc_playing(timeout=60):
 
 
 def wait_for_setup_complete(timeout=30):
-    """Wait until the init request has finished setting up VLC."""
+    """Wait until the init request has finished setting up VLC.
+
+    Keeps waiting past the timeout while VLC is still being started, since
+    retries can take longer than the timeout.
+    """
     if is_setup_complete:
         return True
 
     start_time = time.time()
 
-    while time.time() - start_time < timeout:
+    while time.time() - start_time < timeout or is_vlc_starting:
         if is_setup_complete:
             return True
         time.sleep(0.5)
@@ -1472,10 +1495,203 @@ def resume_fullscreen(hwnd, preferences):
     return_focus_to_browser()
 
 
-def initialize_plugin(preferences):
+def get_bytes_read(status):
+    """Return how much of the media VLC has downloaded or read so far."""
+    stats = status.get("stats") or {}
+    return max(stats.get("readbytes") or 0, stats.get("demuxreadbytes") or 0)
+
+
+def wait_for_playback_to_start(media_url, notify_user=None):
+    """Wait until VLC is showing the video.
+
+    Keeps waiting while the video is still downloading, so slow connections
+    get the time they need. Raises PluginError if VLC can't open the video,
+    the download stalls, VLC closes, or it takes longer than
+    PLAYBACK_MAX_WAIT_SECONDS.
+    """
+    start_time = time.time()
+    last_progress_time = start_time
+    stopped_since = None
+    bytes_read = 0
+    last_displayed_count = None
+    has_shown_slow_notice = False
+
+    while True:
+        now = time.time()
+
+        if vlc_process is None or vlc_process.poll() is not None:
+            raise PluginError(
+                "VLC closed while it was starting. Try again.",
+                f"The VLC process exited while waiting for playback. Media URL: {media_url}",
+                retry_reason="VLC closed while starting",
+            )
+
+        try:
+            status = get_vlc_status()
+        except requests.RequestException:
+            # VLC can be too busy to answer while opening media. If it never
+            # answers again, the stall check below gives up.
+            status = None
+
+        if status:
+            state = status.get("state")
+
+            if state == "stopped":
+                stopped_since = stopped_since or now
+                if now - stopped_since >= PLAYBACK_STOPPED_TIMEOUT_SECONDS:
+                    raise PluginError(
+                        'VLC could not open your video. Check the "Video URL" in the '
+                        "plugin settings. It may be mistyped, offline, or in a format "
+                        "VLC can't play.",
+                        f"VLC stopped trying to open the media. Media URL: {media_url}",
+                        retry_reason="VLC couldn't open your video",
+                    )
+            else:
+                stopped_since = None
+
+            new_bytes_read = get_bytes_read(status)
+            if new_bytes_read > bytes_read:
+                bytes_read = new_bytes_read
+                last_progress_time = now
+
+            if state == "playing":
+                displayed_count = (status.get("stats") or {}).get("displayedpictures") or 0
+                if (
+                    last_displayed_count is not None
+                    and displayed_count > last_displayed_count
+                ):
+                    return
+                last_displayed_count = displayed_count
+
+        waited = now - start_time
+
+        if now - last_progress_time >= PLAYBACK_STALL_TIMEOUT_SECONDS:
+            debug = (
+                f"No new data was received for {PLAYBACK_STALL_TIMEOUT_SECONDS} seconds "
+                f"({bytes_read} bytes received in {waited:.0f} seconds). Media URL: {media_url}"
+            )
+            if bytes_read == 0:
+                raise PluginError(
+                    "Your video didn't start downloading. Check your internet "
+                    'connection and the "Video URL" in the plugin settings.',
+                    debug,
+                    retry_reason="Your video isn't downloading",
+                )
+            raise PluginError(
+                "Your video stopped downloading before it could start playing. "
+                "Check your internet connection.",
+                debug,
+                retry_reason="Your video stopped downloading",
+            )
+
+        if waited >= PLAYBACK_MAX_WAIT_SECONDS:
+            # Not retried, since starting again would restart the download.
+            raise PluginError(
+                f"Your video was still loading after {PLAYBACK_MAX_WAIT_SECONDS // 60} "
+                "minutes, so the plugin stopped waiting. Your internet may be too slow "
+                "for this video. Try a lower quality version, or download the video "
+                "and play the file instead.",
+                f"Video did not start within {PLAYBACK_MAX_WAIT_SECONDS} seconds while "
+                f"still downloading ({bytes_read} bytes received, about "
+                f"{bytes_read / waited / 1000:.1f} KB/s). Media URL: {media_url}",
+            )
+
+        if (
+            not has_shown_slow_notice
+            and waited >= PLAYBACK_SLOW_NOTICE_SECONDS
+            and bytes_read > 0
+        ):
+            has_shown_slow_notice = True
+            display = "Your video is loading slowly. Waiting for it to start..."
+            debug = f"{bytes_read} bytes received in {waited:.0f} seconds. Media URL: {media_url}"
+            print(f"{display} {debug}")
+            if notify_user:
+                notify_user(display, debug)
+
+        time.sleep(0.2)
+
+
+def start_vlc_and_wait_for_playback(media_url, custom_vlc_path, notify_user=None):
+    """Open VLC with the media and wait until it is playing. Returns VLC's window."""
+    open_vlc_with_media(media_url, custom_vlc_path=custom_vlc_path)
+
+    print("Waiting for VLC to begin playing...")
+    wait_for_playback_to_start(media_url, notify_user)
+
+    prepare_display_dimensions()
+    update_current_media_audio_status()
+    time.sleep(0.5)
+
+    hwnd = get_vlc_window()
+    if not hwnd:
+        raise PluginError(
+            "VLC closed while it was starting. Try again.",
+            "The VLC window or process was gone after it started playing.",
+            retry_reason="VLC closed while starting",
+        )
+
+    return hwnd
+
+
+def start_vlc_with_retries(media_url, custom_vlc_path, notify_user=None):
+    """Start VLC, closing it and trying again if it doesn't start properly.
+
+    notify_user(display, debug) is called before each new try so the user can be
+    told. Returns VLC's window and how many tries it took.
+    """
+    global is_vlc_starting
+
+    is_vlc_starting = True
+    try:
+        return try_starting_vlc(media_url, custom_vlc_path, notify_user)
+    finally:
+        is_vlc_starting = False
+
+
+def try_starting_vlc(media_url, custom_vlc_path, notify_user):
+    """The retry loop for start_vlc_with_retries()."""
+    for attempt in range(1, VLC_START_ATTEMPTS + 1):
+        try:
+            hwnd = start_vlc_and_wait_for_playback(media_url, custom_vlc_path, notify_user)
+            return hwnd, attempt
+
+        except PluginError as error:
+            if not error.retry_reason:
+                raise
+            reason, debug = error.retry_reason, error.debug
+            final_error = PluginError(
+                f"{error.display} (Tried {VLC_START_ATTEMPTS} times.)", error.debug
+            )
+
+        except requests.RequestException as error:
+            reason = "VLC stopped responding"
+            debug = f"{type(error).__name__}: {error}"
+            final_error = PluginError(
+                f"{LOST_VLC_MESSAGE} (Tried {VLC_START_ATTEMPTS} times.)", debug
+            )
+
+        close_vlc_after_failed_start()
+
+        if attempt == VLC_START_ATTEMPTS:
+            raise final_error
+
+        display = (
+            f"{reason}. Trying again (attempt {attempt + 1} of {VLC_START_ATTEMPTS})..."
+        )
+        print(f"VLC start attempt {attempt} failed: {debug}\n{display}")
+        if notify_user:
+            notify_user(display, f"Start attempt {attempt} failed: {debug}")
+
+        time.sleep(VLC_START_RETRY_DELAY_SECONDS)
+
+
+def initialize_plugin(preferences, notify_user=None):
     """Open VLC and get it ready.
 
-    Returns True when the browser has keyboard focus afterwards.
+    notify_user(display, debug) is called to tell the user when VLC is being
+    started again or the video is loading slowly.
+    Returns whether the browser has keyboard focus afterwards, and how many
+    tries it took to start VLC.
     """
     global original_foreground_window
     global is_setup_complete
@@ -1497,28 +1713,7 @@ def initialize_plugin(preferences):
 
     media_url = get_media_url_from_preferences(preferences, use_default=True)
     custom_vlc_path = plugin_preferences.get("vlcPath", "")
-    open_vlc_with_media(media_url, custom_vlc_path=custom_vlc_path)
-
-    print("Waiting for VLC to begin playing...")
-    if not wait_for_vlc_playing():
-        close_vlc_after_failed_start()
-        raise PluginError(
-            'VLC could not play your video. Check the "Video URL" in the plugin '
-            "settings. It may be mistyped, offline, or in a format VLC can't play.",
-            f"VLC did not start displaying video within 60 seconds. Media URL: {media_url}",
-        )
-
-    prepare_display_dimensions()
-    update_current_media_audio_status()
-    time.sleep(0.5)
-
-    hwnd = get_vlc_window()
-    if not hwnd:
-        close_vlc_after_failed_start()
-        raise PluginError(
-            "VLC closed while it was starting. Try again.",
-            "The VLC window or process was gone after it started playing.",
-        )
+    hwnd, attempts = start_vlc_with_retries(media_url, custom_vlc_path, notify_user)
 
     make_borderless(hwnd)
 
@@ -1554,7 +1749,7 @@ def initialize_plugin(preferences):
 
     # Opening VLC takes focus away from the browser, which is what makes the
     # Windows taskbar show over the stream.
-    return return_focus_to_browser()
+    return return_focus_to_browser(), attempts
 
 
 def end_plugin():
@@ -1666,7 +1861,7 @@ def custom_plugin_overlay():
                 raise PluginError(
                     "VLC isn't ready. It may still be starting, or it may have "
                     "failed to start. Wait a moment, or stop and restart the extension.",
-                    "VLC setup did not complete within 30 seconds.",
+                    "VLC setup did not complete within 30 seconds (plus any time VLC was still starting).",
                 )
 
             hwnd = get_vlc_window()
@@ -1714,15 +1909,16 @@ def custom_plugin_overlay():
                 restore_borders(hwnd)
 
         elif request_type == "init":
-            is_browser_focused = initialize_plugin(preferences)
+            is_browser_focused, attempts = initialize_plugin(preferences)
 
+            message = "Message from VLC Over Commercials plugin: Success!"
+            if attempts > 1:
+                # This API can only reply once, so mention any retries here.
+                message += f" (VLC needed {attempts} tries to start.)"
             if is_browser_focused:
-                message = "Message from VLC Over Commercials plugin: Success! You are good to go!"
+                message += " You are good to go!"
             else:
-                message = (
-                    "Message from VLC Over Commercials plugin: Success! "
-                    "Click in this window to return focus and you are good to go!"
-                )
+                message += " Click in this window to return focus and you are good to go!"
 
             return jsonify(
                 {
