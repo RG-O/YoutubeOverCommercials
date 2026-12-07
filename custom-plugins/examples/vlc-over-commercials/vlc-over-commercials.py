@@ -11,7 +11,8 @@ import tempfile
 import threading
 import time
 import traceback
-from pathlib import Path
+import urllib.parse
+from pathlib import Path, PureWindowsPath
 
 import requests
 import win32api
@@ -383,11 +384,38 @@ def safely_minimize_window(hwnd):
 # -----------------------------------------------------------------------------
 
 
+def normalize_media_url(media_url):
+    """Turn a local file path or file:/// URL into a URL VLC can open.
+
+    VLC can't open file:/// URLs containing spaces, "#", or "%" unless they
+    are written in URL form (like %20 for a space), and it can't open plain
+    Windows paths sent to it this way. Web URLs are returned unchanged.
+    """
+    # File Explorer's "Copy as path" puts quotes around the path.
+    media_url = media_url.strip().strip('"').strip()
+
+    # A plain Windows path, like C:\Videos\My Movie.mp4 or \\server\share\movie.mp4
+    if re.match(r"^[A-Za-z]:[\\/]", media_url) or media_url.startswith("\\\\"):
+        return PureWindowsPath(media_url).as_uri()
+
+    if media_url.lower().startswith("file:"):
+        path = media_url[len("file:"):].replace("\\", "/")
+        # Encode a "%" that isn't already part of an encoded character (like
+        # %20), then encode spaces, "#", and other characters VLC can't take.
+        path = re.sub(r"%(?![0-9A-Fa-f]{2})", "%25", path)
+        path = urllib.parse.quote(path, safe="/:@!$&'()*+,;=~%")
+        return "file:" + path
+
+    return media_url
+
+
 def get_media_url_from_preferences(preferences, use_default=False):
     """Use typed URL first, otherwise the previously-played dropdown."""
     plugin_preferences = preferences.get("custom_overlay_plugin_preferences", {})
-    media_url = str(plugin_preferences.get("url", "") or "").strip()
-    previous_media_url = str(plugin_preferences.get("previousMediaUrl", "") or "").strip()
+    media_url = normalize_media_url(str(plugin_preferences.get("url", "") or ""))
+    previous_media_url = normalize_media_url(
+        str(plugin_preferences.get("previousMediaUrl", "") or "")
+    )
     if media_url:
         return media_url
     if previous_media_url:
@@ -1987,13 +2015,14 @@ def plugin_manifest():
                         "label": "Video URL",
                         "description": (
                             "Enter a show/movie stream URL, live-stream URL, or local "
-                            "file URL. Leave blank to play previously watched from "
+                            "file path. Leave blank to play previously watched from "
                             "dropdown below."
                         ),
                         "tooltip": (
                             "Enter a show/movie stream URL, live-stream URL, or local "
-                            "file URL. Local file URL format example: "
-                            "file:///C:/Users/user/Downloads/video.mp4"
+                            "file path. For a local file, you can paste its path "
+                            "(like C:\\Users\\user\\Downloads\\My Video.mp4) or a file "
+                            "URL (like file:///C:/Users/user/Downloads/My Video.mp4). "
                             "This field takes priority over Previously Played "
                             "Media below. Leave it blank to use the dropdown."
                         ),

@@ -46,6 +46,8 @@ or report any issues or enhancement requests on the [issues tab](https://github.
 - VLC is now automatically restarted (up to 3 tries) if it doesn't open properly or your video doesn't start playing, with a message letting you know when it is trying again (Plugin Party Pack only, the standalone plugin lets you know how many tries it took when it finishes)
 - Slow-loading videos (like large 4K videos on slower internet) are now given as long as they need to start (up to 3 minutes) as long as they are still downloading, with a message letting you know your video is loading slowly (Plugin Party Pack only)
 - A video that VLC can't open (like a mistyped URL) is now reported within seconds instead of after a minute
+- Fixed local files not playing when their name or folder has spaces (or characters like # or %) in it
+- Local files can now be played by pasting their normal path (like C:\Users\user\Downloads\My Video.mp4), including from File Explorer's "Copy as path"
 
 ### Version 1.1.1
 
